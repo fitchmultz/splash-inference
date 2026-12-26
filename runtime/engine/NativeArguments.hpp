@@ -2,8 +2,10 @@
 
 #include "engine/Engine.hpp"
 #include "engine/RuntimeResources.hpp"
+#include "model/NemoChonk.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 
 namespace splash::engine {
@@ -23,7 +25,7 @@ struct NativeArguments final {
   // Its model is as served for maxContext (model::servedFor); an empty cacheRoot stands for
   // ~/Library/Caches/Splash/prefix-cache.
   RuntimeResourcesConfig resources{.cacheDisk = {.automatic = true}};
-  bool residentTarget = false;
+  std::optional<model::NemoTrunk> residentTrunk;
   // Zero for auto.
   uint32_t maxContext = 0;
   SchedulerConfig scheduling;

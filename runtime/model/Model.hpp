@@ -37,6 +37,19 @@ struct PrefillFfnBuffers;
 
 namespace model {
 class KvPageSources;
+
+// Hashed cache_salt, all zeroes for the shared default workspace.
+struct CacheSalt final {
+  uint64_t lo = 0, hi = 0;
+  bool operator==(const CacheSalt &) const = default;
+};
+
+// Borrowed for one lookup during submit. An empty page means the block is no longer matchable.
+struct LookupPage final {
+  uint64_t parent = 0;
+  std::span<const uint32_t> tokens{};
+};
+using LookupPageReader = std::function<LookupPage(uint64_t)>;
 } // namespace model
 
 enum class WorkKind : uint8_t { Prefill, Decode };
@@ -87,6 +100,10 @@ struct SamplingParameters final {
   uint64_t seed = 0;
 
   bool operator==(const SamplingParameters &) const = default;
+
+  [[nodiscard]] double minPLogitOffset() const noexcept {
+    return minP > 0 ? temperature * std::log(double(minP)) : -std::numeric_limits<double>::infinity();
+  }
 
   // A sampling temperature is at least FLT_MIN: the kernels divide by it, and Metal flushes a subnormal to zero.
   [[nodiscard]] std::optional<std::string_view>
@@ -162,6 +179,7 @@ struct ModelRequest final {
   const ThinkingBudget *thinkingBudget = nullptr;
   // Prompt tokens taken from a cached state. Every image whose pixels the request omits must end within them.
   uint32_t restoredTokens = 0;
+  model::CacheSalt cacheSalt{};
 };
 
 // An image, or a video's group of two frames, as the run of placeholder tokens it fills, one per merged patch group.
@@ -366,6 +384,7 @@ struct ModelBatchItem final {
   std::vector<StateCapture> stateCaptures{};
   // Table j holds, by logical page, the j-th page of each block's window unit. Empty without a window.
   std::span<const std::vector<uint32_t>> windowTables{};
+  model::LookupPageReader lookupPage{};
 
   // A chunk attends before the next one fills its last page, and even a masked BF16 value there can add 0 x NaN. Clears
   // that page only if this chunk starts it and the command will fill it.
@@ -784,6 +803,9 @@ public:
   virtual void setDraftContextPlan(uint64_t requestId,
                                    DraftContextPlan plan) = 0;
   [[nodiscard]] virtual PromptReads *promptReads() const noexcept { return nullptr; }
+  // Only after the engine accepts a command's result. The spans expire on return.
+  virtual void publishLookup(uint32_t, std::span<const uint32_t>, std::span<const uint64_t>,
+                             std::span<const ImageSpan>) {}
   // A ticket that is ready at once need not call `completion`.
   [[nodiscard]] virtual std::unique_ptr<ModelBatchTicket>
   submit(const BatchPlan &plan, std::span<const ModelBatchItem> items,

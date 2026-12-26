@@ -106,12 +106,93 @@ void verifyRowNormalization(Fixture &f) {
   b.output = sharedBuffer(f.backend, rows * GDP_OUTPUT * 2);
   for (const auto count : {rows, 8u}) {
     CommandGraph graph;
-    DeltaProduct::add(graph, w, state, b, count);
+    if (count == rows) {
+      const DeltaConvParams p{count, 0, 0, 1.0F / std::sqrt(float(GDP_KEY)), 1, 0, GDP_PACKED_WIDTH, 0};
+      graph.add("delta_conv_qkv",
+                {b.packed, state.history[0], state.history[1], state.history[2], w.convolution[0], w.convolution[1],
+                 w.convolution[2], b.convolved[0], b.convolved[1], b.convolved[2]},
+                p, {GDP_HEADS + 2u * GDP_HEADS * GDP_STEPS, rows / 32u, 1}, {GDP_KEY, 1, 1});
+    } else {
+      DeltaProduct::add(graph, w, state, b, count);
+    }
     static_cast<void>(f.backend.submitCommandAsync(graph.dispatches()).wait());
     const auto *keys = static_cast<const float *>(b.convolved[1].contents());
     const float expected = 1.0F / std::sqrt(float(GDP_KEY));
     for (uint32_t i = 0; i < count * GDP_K; ++i)
       require(std::abs(keys[i] - expected) < 1e-5F, "another row changed key normalization");
+  }
+}
+
+void verifyPrefill(Fixture &f, uint32_t rows, bool capture) {
+  const auto &w = f.weights;
+  // A nonzero lane offset and a committed slot exercise both address bases.
+  constexpr uint32_t offset = 3, slot = 2;
+  const uint32_t snapshots = capture ? rows : 1u;
+  auto ref = f.initial(std::max(slot + 1, snapshots)), fused = f.initial(std::max(slot + 1, snapshots));
+  auto raw = f.values(uint64_t{offset + rows} * GDP_PACKED_WIDTH);
+  auto *in = static_cast<uint16_t *>(raw.contents());
+  in[(offset + 1) * GDP_PACKED_WIDTH + GDP_PACKED_DECAY_OFFSET] = roundBfloat16(1000.0F);
+  DeltaProductBuffers b;
+  b.packed = f.backend.view(raw, uint64_t{offset} * GDP_PACKED_WIDTH * 2, uint64_t{rows} * GDP_PACKED_WIDTH * 2);
+  b.recurrent = sharedBuffer(f.backend, uint64_t{rows} * GDP_OUTPUT * 4);
+  b.output = sharedBuffer(f.backend, uint64_t{rows} * GDP_OUTPUT * 2);
+  auto expected = sharedBuffer(f.backend, b.recurrent.sizeBytes());
+  std::array<MetalBuffer, 3> conv;
+  for (uint32_t i = 0; i < 3; ++i) {
+    const uint32_t width = DeltaProduct::widths[i];
+    conv[i] = sharedBuffer(f.backend, uint64_t{rows} * width * 4);
+    auto history = f.values((GDP_TAPS - 1) * width);
+    for (auto *s : {&ref, &fused}) {
+      auto *dst = static_cast<uint8_t *>(s->history[i].contents()) + slot * history.sizeBytes();
+      std::memcpy(dst, history.contents(), history.sizeBytes());
+    }
+  }
+  auto *mem = static_cast<float *>(ref.memory.contents()) + slot * GDP_OUTPUT * GDP_KEY;
+  for (uint32_t i = 0; i < GDP_OUTPUT * GDP_KEY; ++i) mem[i] = float(int(f.rng() % 41) - 20) / 64;
+  std::memcpy(fused.memory.contents(), ref.memory.contents(), ref.memory.sizeBytes());
+  DeltaProduct::commit(fused, slot + 1);
+  const DeltaConvParams p{rows, 0, 0, 1.0F / std::sqrt(float(GDP_KEY)), snapshots, slot, GDP_PACKED_WIDTH, 0};
+  const DeltaScanParams scan{rows, snapshots, slot, GDP_PACKED_WIDTH, GDP_PACKED_BETA_OFFSET, GDP_PACKED_WIDTH,
+                             GDP_PACKED_DECAY_OFFSET, GDP_PACKED_WIDTH, GDP_PACKED_GATE_OFFSET};
+  CommandGraph graph;
+  graph.add("delta_conv_qkv",
+            {b.packed, ref.history[0], ref.history[1], ref.history[2], w.convolution[0], w.convolution[1],
+             w.convolution[2], conv[0], conv[1], conv[2]},
+            p, {GDP_HEADS + 2u * GDP_HEADS * GDP_STEPS, (rows + 31u) / 32u, 1}, {GDP_KEY, 1, 1});
+  graph.add("delta_carry_qkv", {b.packed, ref.history[0], ref.history[1], ref.history[2]}, p,
+            {(GDP_Q + GDP_K + GDP_V) / 128u, 1, 1}, {128, 1, 1});
+  graph.add("delta_product", {conv[0], conv[1], conv[2], b.packed, b.packed, w.logA, w.bias, ref.memory, expected},
+            scan, {GDP_HEADS * (GDP_VALUE / 16u), 1, 1}, {128, 1, 1});
+  DeltaProduct::add(graph, w, fused, b, rows, capture);
+  const auto &dispatches = graph.dispatches();
+  require(dispatches.size() == 6 && dispatches[3].pipelineName == "delta_product_a3" &&
+              dispatches[3].threadgroups.x == 192 && dispatches[3].threadsPerThreadgroup.x == 128 &&
+              dispatches[4].pipelineName == "delta_carry_qkv" && dispatches[5].pipelineName == "delta_gate",
+          "packed prefill must scan, publish carry and gate exactly once");
+  static_cast<void>(f.backend.submitCommandAsync(graph.dispatches()).wait());
+  auto compare = [](const MetalBuffer &a, const MetalBuffer &b, size_t bytes, float tolerance, const char *what) {
+    const auto *x = static_cast<const float *>(a.contents()), *y = static_cast<const float *>(b.contents());
+    float worst = 0;
+    for (size_t i = 0; i < bytes / sizeof(float); ++i) {
+      const float error = std::abs(x[i] - y[i]);
+      require(std::isfinite(error), "nonfinite A3 result");
+      worst = std::max(worst, error);
+    }
+    if (worst >= tolerance) throw std::runtime_error(std::string(what) + " max error " + std::to_string(worst));
+  };
+  compare(expected, b.recurrent, expected.sizeBytes(), 1e-6F, "A3 output");
+  compare(ref.memory, fused.memory, snapshots * DeltaProduct::stateBytes, 1e-6F, "A3 state");
+  constexpr std::array offsets{GDP_PACKED_Q_OFFSET, GDP_PACKED_K_OFFSET, GDP_PACKED_V_OFFSET};
+  for (uint32_t i = 0; i < 3; ++i) {
+    require(!std::memcmp(ref.history[i].contents(), fused.history[i].contents(), ref.history[i].sizeBytes()),
+            "A3 changed carry bytes");
+    const auto width = DeltaProduct::widths[i];
+    const auto *last = static_cast<const uint16_t *>(fused.history[i].contents()) +
+                       (snapshots - 1u) * (GDP_TAPS - 1u) * width;
+    for (uint32_t j = 0; j < GDP_TAPS - 1u; ++j) {
+      const auto *source = in + (offset + rows - (GDP_TAPS - 1u) + j) * GDP_PACKED_WIDTH + offsets[i];
+      require(!std::memcmp(last + j * width, source, width * 2), "A3 carry did not match raw projection");
+    }
   }
 }
 
@@ -231,6 +312,50 @@ void verify(Fixture &f) {
       require(std::equal(reference.begin(), reference.end(), pOut), "fused packed rollback changed output");
     }
 
+    // Both subtrees have grandchildren. Row 2 reuses the incoming state
+    // slot; its siblings must still see the original carry and their parent.
+    {
+      constexpr std::array<TreeRow, 8> tree{{
+          {1, SPLASH_TREE_ROOT, 0}, {3, 0, 1}, {5, 0, 1}, {11, 1, 2},
+          {19, 1, 2}, {37, 2, 2}, {75, 3, 3}, {165, 5, 3},
+      }};
+      auto branch = f.initial(8), direct = f.initial();
+      runPacked(branch, 0, 3, true);
+      DeltaProduct::commit(branch, 3);
+      auto bb = pb;
+      bb.output = sharedBuffer(f.backend, pb.output.sizeBytes());
+      for (uint32_t i = 0; i < 3; ++i) bb.convolved[i] = sharedBuffer(f.backend, pb.convolved[i].sizeBytes());
+      const std::array<DeltaBatchLane, 2> lanes{{{&direct, 0, 1, false}, {&branch, 1, 8, true, tree}}};
+      CommandGraph g;
+      DeltaProduct::addBatch(g, w, lanes, bb, Fixture::rows);
+      require(g.dispatches().size() == 2 && g.dispatches()[1].pipelineName == "delta_product_gate_batch" &&
+                  g.dispatches()[1].threadgroups.x == GDP_HEADS && g.dispatches()[1].threadgroups.y == lanes.size(),
+              "tree GDP must scan all chains and branches in one dispatch");
+      static_cast<void>(f.backend.submitCommandAsync(g.dispatches()).wait());
+      for (uint32_t terminal = 0; terminal < tree.size(); ++terminal) {
+        auto ar = f.initial();
+        runPacked(ar, 0, 3);
+        for (uint32_t r = 0; r <= terminal; ++r)
+          if (tree[terminal].ancestors & (1u << r)) runPacked(ar, 1 + r, 1);
+        auto equalRow = [](const MetalBuffer &a, uint32_t i, const MetalBuffer &b, uint32_t j, size_t bytes) {
+          return !std::memcmp(static_cast<const uint8_t *>(a.contents()) + i * bytes,
+                              static_cast<const uint8_t *>(b.contents()) + j * bytes, bytes);
+        };
+        DeltaProduct::commit(branch, terminal + 1);
+        require(branch.slot == terminal && equalRow(branch.memory, branch.slot, ar.memory, 0, DeltaProduct::stateBytes),
+                "tree GDP terminal state differs from AR");
+        require(equalRow(bb.output, terminal + 1, pb.output, terminal + 1, GDP_OUTPUT * 2),
+                "tree GDP gated output differs from AR");
+        for (uint32_t i = 0; i < 3; ++i) {
+          const uint32_t width = DeltaProduct::widths[i];
+          require(equalRow(bb.convolved[i], terminal + 1, pb.convolved[i], 0, width * 4),
+                  "tree GDP convolution differs from AR");
+          require(equalRow(branch.history[i], branch.slot, ar.history[i], 0, width * (GDP_TAPS - 1) * 2),
+                  "tree GDP carry differs from AR");
+        }
+      }
+    }
+
     // Verify batched multi-lane packed GDP (3 ragged lanes of 1, 4, 4 rows with
     // mixed capture and non-zero read slot) matches single-lane DeltaProduct::add bit-exact.
     {
@@ -296,6 +421,8 @@ int main(int argc, char **argv) {
     Fixture f(backend);
     verify(f);
     verifyRowNormalization(f);
+    verifyPrefill(f, DeltaProduct::prefillRows, true);
+    verifyPrefill(f, 65, false);
     std::cout << "delta product passed\n";
     return 0;
   } catch (const std::exception &error) {

@@ -1259,6 +1259,8 @@ void Engine::publishCommittedBlocks(Request &active, uint32_t committedTokens) {
   cache_.publishCommittedBlocks(id, active.exactTokens, replayed, promptIdentity(active.request), reads);
   active.unreadDeduplicatedKvTokens += cache_.publishCommittedBlocks(
       id, active.exactTokens, committedTokens, promptIdentity(active.request), reads);
+  model_.publishLookup(*active.lane, std::span(active.exactTokens).first(committedTokens),
+                       cache_.publishedBlocks(id), active.request.images);
   // A block shared with the prompt does not show that a reply was rendered back.
   cache_.noteReply(active.request.id, std::max(active.publishedTokens / KvCache::pageTokens, replyBlock));
   cache_.noteReplyStart(active.request.id, active.promptTokens);
@@ -1561,6 +1563,8 @@ Engine::Prepared Engine::prepare(const BatchPlan &plan, std::vector<ModelBatchIt
       item.inputTokens =
           std::span<const uint32_t>(active.exactTokens)
               .subspan(scheduled.promptOffset, scheduled.tokenCount);
+    else
+      item.lookupPage = [this](uint64_t block) { return cache_.lookupPage(block); };
     active.fittingRows += std::min(active.fittingRows, std::numeric_limits<uint32_t>::max() - active.fittingRows);
     item.stateCaptures = std::move(states[index]);
     items.push_back(std::move(item));

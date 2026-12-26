@@ -501,6 +501,8 @@ public:
                                   uint32_t committedTokens,
                                   PromptIdentity identity, uint64_t readBytes = 0);
   [[nodiscard]] uint64_t blockAt(uint64_t requestId, uint32_t boundary) const;
+  [[nodiscard]] std::span<const uint64_t> publishedBlocks(uint64_t id) const { return request(id).cachedBlocks; }
+  [[nodiscard]] model::LookupPage lookupPage(uint64_t block) const { return kv_.lookupPage(block); }
   // False when the state has no copy in RAM: the caller then publishes the one it holds.
   [[nodiscard]] bool reuseCompositeState(uint64_t kvBlock, bool checkpoint) {
     return stateResident(kvBlock) && reuseStoredState(kvBlock, checkpoint);

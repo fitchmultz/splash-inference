@@ -75,6 +75,9 @@ enum class LookupAgreement : uint8_t {
 // then decayed counts of the engine's own cycles, greedy and sampled lanes' apart.
 class LookupAcceptance final {
 public:
+  enum class Source { Local, Workspace };
+  explicit LookupAcceptance(Source source = Source::Local) : source_(source) {}
+
   // Lengths 3, 4-7, 8-15, 16-31, 32-63 and 64; depths 0, 1, 2-3, 4-7, 8-15 and 16 or more.
   static constexpr uint32_t kLengthBuckets = 6;
   static constexpr uint32_t kDepthBuckets = 6;
@@ -145,6 +148,7 @@ private:
     double labels = 0.0;
   };
   using Counts = std::array<std::array<std::array<Count, kAgreements>, kDepthBuckets>, kLengthBuckets>;
+  Source source_;
   // The greedy lanes', then the sampled lanes'.
   std::array<Counts, 2> counts_{};
 };

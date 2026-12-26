@@ -1,3 +1,4 @@
+#include "LinearNumerics.hpp"
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
 #include "engine/Cache.hpp"
@@ -15,6 +16,7 @@
 #include "ops/ExecutionPlans.hpp"
 #include "ops/HybridText.hpp"
 #include "ops/Pixtral.hpp"
+#include "ops/Q6G32.hpp"
 #include "ops/RowCopy.hpp"
 #include "ops/SparseSelect.hpp"
 
@@ -37,6 +39,7 @@ namespace {
 
 using namespace splash::test;
 using namespace splash::metal;
+using splash::model::NemoTrunk;
 using splash::ops::SparseHistory;
 using splash::roundBfloat16;
 using splash::widenBfloat16;
@@ -407,7 +410,8 @@ void groupedExperts(MetalBackend &backend) {
 }
 
 void int8ExpertPrefill(MetalBackend &backend) {
-  constexpr uint32_t rows = 64, first = 3, groupedRows = first + rows;
+  constexpr uint32_t rows = LATENT_INT8_ROWS, first = 3, groupedRows = first + rows;
+  constexpr uint32_t sizes[] = {7, 11, 23, 39, 51, 64, 65, 80, 81, 96, 97, 112, rows};
   constexpr auto pairs = [] {
     std::array<int8_t, 512> result{};
     for (size_t i = 0; i < 256; ++i) {
@@ -440,25 +444,35 @@ void int8ExpertPrefill(MetalBackend &backend) {
   const auto xs = zeros(backend, rows * 4);
   auto *x = static_cast<int8_t *>(tokens.contents());
   for (uint32_t t = 0; t < rows; ++t) {
-    x[t * LATENT_WIDTH] = int(t) - 32;
+    x[t * LATENT_WIDTH] = int(t) - 64;
     x[(t + 1) * LATENT_WIDTH - 1] = 127;
     static_cast<float *>(xs.contents())[t] = t % 2 ? 0.125f : 0.0625f;
   }
   packed[LATENT_WIDTH / 2 - 1] = 0x70;
   exp[LATENT_WIDTH / 32 - 1] += 3;
   packed[LATENT_WIDTH / 2] = 1;
+  packed[(LATENT_HIDDEN - 1) * LATENT_WIDTH / 2] = 1;
   const auto groupedX = zeros(backend, (groupedRows + 64) * LATENT_WIDTH);
-  desc[10] = rows;
-  CommandGraph expand;
-  expand.add("latent_gather_int8", {tokens, grouped, groupedX}, {groupedRows, 1, 1}, {LATENT_WIDTH / 8, 1, 1});
-  expand.add("latent_expand_int8", {groupedX, codes, exps, grouped, tiles, hidden, bases, xs},
-             pairs, {LATENT_HIDDEN / LATENT_INT8_TILE, 1, 1}, {LATENT_INT8_TILE, 1, 1});
-  static_cast<void>(backend.submitCommandAsync(expand.dispatches()).wait());
-  for (uint32_t row = first; row < groupedRows; ++row) {
-    const uint32_t t = routes[row] / LATENT_ROUTES;
-    const float z = float(x[t * LATENT_WIDTH]) * static_cast<float *>(xs.contents())[t] / 16;
-    const float v = 16 * std::tanh(std::max(0.0f, z) / 16);
-    require(bits(hidden)[row * LATENT_HIDDEN + 1] == roundBfloat16(v * v), "W1 gathered the wrong token");
+  CommandGraph gather;
+  gather.add("latent_gather_int8", {tokens, grouped, groupedX}, {groupedRows, 1, 1}, {LATENT_WIDTH / 8, 1, 1});
+  static_cast<void>(backend.submitCommandAsync(gather.dispatches()).wait());
+  for (uint32_t live : sizes) {
+    desc[10] = live;
+    std::memset(hidden.contents(), 0, hidden.sizeBytes());
+    CommandGraph expand;
+    expand.add("latent_expand_int8", {groupedX, codes, exps, grouped, tiles, hidden, bases, xs},
+               pairs, {LATENT_HIDDEN / LATENT_INT8_TILE, 1, 1}, {LATENT_INT8_THREADS, 1, 1});
+    static_cast<void>(backend.submitCommandAsync(expand.dispatches()).wait());
+    for (uint32_t row = first; row < first + live; ++row) {
+      const uint32_t t = routes[row] / LATENT_ROUTES;
+      const float z = float(x[t * LATENT_WIDTH]) * static_cast<float *>(xs.contents())[t] / 16;
+      const float v = 16 * std::tanh(std::max(0.0f, z) / 16);
+      require(bits(hidden)[row * LATENT_HIDDEN] != 0, "W1 skipped a live row");
+      for (uint32_t c : {1u, LATENT_HIDDEN - 1})
+        require(bits(hidden)[row * LATENT_HIDDEN + c] == roundBfloat16(v * v), "W1 gathered the wrong token");
+    }
+    if (live < rows)
+      require(bits(hidden)[(first + live) * LATENT_HIDDEN] == 0, "W1 overwrote the next expert");
   }
   CommandGraph quantize;
   quantize.add("latent_quantize_hidden", {hidden, scales}, {groupedRows, 1, 1}, {32, 1, 1});
@@ -468,7 +482,7 @@ void int8ExpertPrefill(MetalBackend &backend) {
 
   // Dyadic activation scales and sparse weights keep every reference partial
   // exactly representable. Check both ends of the row and a channel without corrections.
-  constexpr uint32_t channel = 346, blocks = LATENT_HIDDEN / 32;
+  constexpr uint32_t channel = 6 * LATENT_INT8_TILE - 1, blocks = LATENT_HIDDEN / 32;
   constexpr uint8_t tail[] = {0, 1, 2, 3, 5, 127};
   const auto exceptions = sharedBuffer(backend, sizeof(tail));
   std::memcpy(exceptions.contents(), tail, sizeof(tail));
@@ -496,15 +510,18 @@ void int8ExpertPrefill(MetalBackend &backend) {
   }
   const auto out = zeros(backend, rows * LATENT_ROUTES * LATENT_WIDTH * 4);
   auto *actual = static_cast<float *>(out.contents());
-  for (uint32_t live : {7u, 11u, 23u, 39u, 51u, rows}) {
+  for (uint32_t live : sizes) {
     desc[10] = live;
     range[1] = first + live;
+    std::memset(out.contents(), 0, out.sizeBytes());
     CommandGraph contract;
     contract.add("latent_contract_int8", {hidden, codes, exps, grouped, tiles, out, bases, scales},
-                 pairs, {LATENT_WIDTH / LATENT_INT8_TILE, 1, 1}, {LATENT_INT8_TILE, 1, 1});
+                 pairs, {LATENT_WIDTH / LATENT_INT8_TILE, 1, 1}, {LATENT_INT8_THREADS, 1, 1});
     contract.add("latent_correct_int8", {hidden, codes, exps, grouped, starts, out, jobs, exceptions, scales},
                  pairs, {1, 1, 1}, {32, 1, 1});
     static_cast<void>(backend.submitCommandAsync(contract.dispatches()).wait());
+    if (live < rows)
+      require(actual[routes[first + live] * LATENT_WIDTH + channel] == 0, "W2 scattered a padded row");
     for (uint32_t r = first; r < first + live; ++r) {
       for (uint32_t c : {channel, channel + 1}) {
         float reference = 0;
@@ -533,7 +550,7 @@ void ffnPrefill(MetalBackend &backend) {
   }
   const splash::ops::TextMatrix bf16{weights, width, width}, q8{codes, width, width, scales};
   const splash::ops::TextMatrix q8Half{codes, width, width, halfScales(backend, scales), true};
-  for (uint32_t rows : {15u, 65u, 129u}) {
+  for (uint32_t rows : {15u, 17u, 32u, 65u, 129u}) {
     const bool int8 = rows == 129;
     if (int8 && backend.capabilities().gpuClass() < splash::GpuClass::Apple10) continue;
     splash::ops::HybridText text(backend, rows, 128, int8);
@@ -568,15 +585,60 @@ void ffnPrefill(MetalBackend &backend) {
                   TextInt8GemmParams{rows, width, width, 2},
                   {width / TEXT_INT8_TILE_N * ((rows + TEXT_INT8_TILE_M - 1) / TEXT_INT8_TILE_M), 1, 1});
       } else {
-        const uint32_t tile = rows < 32 ? 16 : 64;
-        const char *kernel = m.fp16Scales ? (tile == 16 ? "text_project_q8_add_r16_f16" : "text_project_q8_add_r64_f16")
-                                          : (tile == 16 ? "text_project_q8_add_r16" : "text_project_q8_add_r64");
+        const uint32_t tile = rows <= 16 ? 16 : rows <= 32 ? 32 : 64;
+        const auto kernel = "text_project_q8_add_r" + std::to_string(tile) + (m.fp16Scales ? "_f16" : "");
         graph.add(kernel, {text.input, codes, m.scales, add}, p,
                   {width / 64, (rows + tile - 1) / tile, 1}, {128, 1, 1});
       }
       static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
       require(!std::memcmp(ref.contents(), text.delta.packed.contents(), bytes), "FFN prefill ReLU2 rounding changed");
       require(!std::memcmp(addRef.contents(), add.contents(), bytes), "routed prefill add rounding changed");
+      if (int8 && m.isQ8()) {
+        CommandGraph fused, separate, warm;
+        warm.prepareAlternates();
+        text.dense(warm, m, m, 9);
+        text.dense(fused, m, m, rows);
+        require(fused.dispatches().size() == 3, "W2 requantized the W1 output");
+        for (const auto &op : fused.dispatches())
+          require(std::ranges::any_of(warm.dispatches(), [&](const auto &w) { return op.pipelineName == w.pipelineName; }),
+                  "INT8 FFN missing a prewarmed pipeline");
+        text.project(separate, m, ref, addRef, rows);
+        static_cast<void>(backend.submitCommandAsync(separate.dispatches()).wait());
+        const auto &w2 = separate.dispatches().back();
+        const uint32_t size = text_int8_storage_rows(rows) * width;
+        std::vector<uint8_t> refCodes(size), refScales(size / 16);
+        std::memcpy(refCodes.data(), w2.buffers[0].buffer.contents(), size);
+        std::memcpy(refScales.data(), w2.buffers[1].buffer.contents(), size / 16);
+        static_cast<void>(backend.submitCommandAsync(fused.dispatches()).wait());
+        const auto &packed = fused.dispatches().back();
+        require(!std::memcmp(refCodes.data(), packed.buffers[0].buffer.contents(), size) &&
+                    !std::memcmp(refScales.data(), packed.buffers[1].buffer.contents(), size / 16),
+                "W1 fused quantization changed codes or scales, including padding");
+        require(!std::memcmp(addRef.contents(), text.update.contents(), bytes), "fused INT8 FFN changed W2 output");
+        // Independent row-major dot products catch a shared weight-panel
+        // permutation that would affect both the separate and fused paths.
+        const auto *weights = static_cast<const int8_t *>(codes.contents());
+        for (uint32_t r : {0u, 17u, 32u, 71u, 127u, 128u}) {
+          const auto *x = bits(ref) + r * width;
+          std::array<Int8Block, width / 64> blocks;
+          for (uint32_t b = 0; b < blocks.size(); ++b) {
+            float peak = 0;
+            for (uint32_t k = 0; k < 64; ++k) peak = std::max(peak, std::abs(widenBfloat16(x[b * 64 + k])));
+            blocks[b] = int8Block(peak);
+          }
+          for (uint32_t c = 0; c < width; ++c) {
+            float sum = 0;
+            for (uint32_t k = 0; k < width; k += 32) {
+              const auto block = blocks[k / 64];
+              int dot = 0;
+              for (uint32_t j = 0; j < 32; ++j)
+                dot += int8Code(widenBfloat16(x[k + j]), block) * weights[c * width + k + j];
+              sum = std::fma(block.scale * widenBfloat16(bits(scales)[(c * width + k) / 32]), float(dot), sum);
+            }
+            require(bits(text.update)[r * width + c] == roundBfloat16(sum), "staged INT8 Q8 dot product mismatch");
+          }
+        }
+      }
     }
   }
 }
@@ -623,10 +685,72 @@ void q8Prefill(MetalBackend &backend, bool int8Activations) {
                  backend.view(text.delta.output, split * inputs * 2, (padded - split) * inputs * 2),
                  backend.view(expected, split * outputs * 2, (rows - split) * outputs * 2), rows - split);
     text.project(graph, weights, text.delta.output, actual, rows);
+    if (int8Activations) {
+      const auto &gemm = graph.dispatches().back();
+      require(gemm.pipelineName == "text_project_q8_int8" &&
+                  static_cast<const TextInt8GemmParams *>(gemm.bytes[0].data)->walk_tgs == 16,
+              "long Q8 projection did not reuse weights across 16 row tiles");
+    }
     static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
     require(std::equal(out, out + rows * outputs, bits(expected)), "Q8 prefill depends on chunk boundaries");
     require(std::all_of(out + rows * outputs, out + padded * outputs, [](auto v) { return v == 0xffff; }),
             "Q8 prefill wrote past the final row");
+  }
+}
+
+// Q6 expands to signed bytes that are multiples of four. A Q8 image
+// with those bytes and quarter scales must give the same projections.
+void q6Projections(MetalBackend &backend) {
+  using namespace splash::ops;
+  constexpr uint32_t width = 256, groups = width * width / 32, rows = 129;
+  const auto image = sharedBuffer(backend, q6g32::bytes(groups));
+  const auto codes = sharedBuffer(backend, width * width);
+  const auto scales = sharedBuffer(backend, groups * 2);
+  std::vector<uint16_t> source(width * width);
+  std::mt19937 rng(6932);
+  for (uint32_t g = 0; g < groups; ++g) {
+    const float s = std::ldexp(1.0f, -8 - int(g % 4));
+    static_cast<_Float16 *>(scales.contents())[g] = s / 4;
+    for (uint32_t i = 0; i < 32; ++i) {
+      const int v = i == g % 32 ? -32 : int(rng() % 64) - 32;
+      source[g * 32 + i] = roundBfloat16(v * s);
+      static_cast<int8_t *>(codes.contents())[g * 32 + i] = v * 4;
+    }
+  }
+  q6g32::pack(static_cast<uint8_t *>(image.contents()), groups, 0, source.data(), groups);
+  const TextMatrix q6{backend.view(image, 0, q6g32::codeBytes(groups)), width, width,
+                      backend.view(image, q6g32::codeBytes(groups), groups * 2), true, TextMatrix::Encoding::Q6};
+  const TextMatrix q8{codes, width, width, scales, true};
+  const bool int8 = backend.capabilities().gpuClass() >= splash::GpuClass::Apple10;
+  HybridText text(backend, rows, 128, int8);
+  for (uint32_t i = 0; i < DenseLinear::paddedRows(rows) * width; ++i)
+    bits(text.input)[i] = roundBfloat16(float(int(rng() % 257) - 128) / 128);
+  const auto ref = sharedBuffer(backend, rows * width * 2);
+  CommandGraph warm;
+  warm.prepareAlternates();
+  text.project(warm, q6, text.input, ref, 1);
+  text.prepareQuantizedProjections(warm, q6);
+  auto checkWarm = [&](const CommandGraph &graph) {
+    for (const auto &op : graph.dispatches())
+      require(std::ranges::any_of(warm.dispatches(), [&](const auto &w) { return op.pipelineName == w.pipelineName; }),
+              "Q6 pipeline missing at warmup");
+  };
+  for (uint32_t n : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 17u, 33u, rows}) {
+    CommandGraph graph;
+    text.project(graph, q6, text.input, text.update, n);
+    checkWarm(graph);
+    text.project(graph, q8, text.input, ref, n);
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    require(!std::memcmp(ref.contents(), text.update.contents(), n * width * 2), "Q6 projection differs from Q8");
+
+    CommandGraph first, second;
+    text.dense(first, q8, q8, n);
+    text.dense(second, q6, q6, n);
+    checkWarm(second);
+    static_cast<void>(backend.submitCommandAsync(first.dispatches()).wait());
+    std::memcpy(ref.contents(), text.update.contents(), n * width * 2);
+    static_cast<void>(backend.submitCommandAsync(second.dispatches()).wait());
+    require(!std::memcmp(ref.contents(), text.update.contents(), n * width * 2), "Q6 FFN differs from Q8");
   }
 }
 
@@ -637,12 +761,15 @@ void q8VerifyHead(MetalBackend &backend) {
   const auto codes = sharedBuffer(backend, outputs * inputs);
   const auto scales = sharedBuffer(backend, outputs * inputs / 16);
   const auto logits = sharedBuffer(backend, rows * outputs * 4);
+  const auto ids = sharedBuffer(backend, rows * 4);
+  auto *winners = static_cast<uint32_t *>(ids.contents());
   const splash::ops::TextMatrix head{codes, outputs, inputs, scales};
   auto *input = bits(x), *scale = bits(scales);
   auto *q = static_cast<int8_t *>(codes.contents());
   auto *out = static_cast<float *>(logits.contents());
   std::mt19937 rng(196);
   for (uint32_t i = 0; i < rows * inputs; ++i) input[i] = roundBfloat16(float(int(rng() % 17) - 8) / 16);
+  std::fill_n(input, inputs, 0); // Tied logits across tiles choose the first allowed token.
   for (uint32_t i = 0; i < outputs * inputs; ++i) q[i] = int(rng() % 255) - 127;
   for (uint32_t i = 0; i < outputs * inputs / 32; ++i) scale[i] = roundBfloat16(float(1 + rng() % 7) / 256);
   // The tiles round weights, not logits, to BF16. These small dyadic
@@ -665,12 +792,32 @@ void q8VerifyHead(MetalBackend &backend) {
       const auto steps = graph.dispatches();
       const auto &name = steps.front().pipelineName;
       const char *m16 = matrix.fp16Scales ? "text_project_q8_m16_f32_f16" : "text_project_q8_m16_f32";
+      const char *m32 = matrix.fp16Scales ? "text_project_q8_m32_f32_f16" : "text_project_q8_m32_f32";
       const char *m64 = matrix.fp16Scales ? "text_project_q8_m64_f32_f16" : "text_project_q8_m64_f32";
-      require(name == m16 || (n != 9 && name == m64), "verify head fell back to eight-row projection");
+      require(name == (n <= 16 ? m16 : n <= 32 ? m32 : m64) && steps.front().threadgroups.y == 1,
+              "verify head streamed weights more than once");
       static_cast<void>(backend.submitCommandAsync(steps).wait());
       require(std::equal(out, out + n * outputs, ref.begin()), "tiled verify logits differ from rounded Q8 weights");
       require(std::all_of(out + n * outputs, out + rows * outputs, [](float v) { return v == -INFINITY; }),
               "verify head wrote padded rows");
+      if (n > TEXT_Q8_ARGMAX_ROWS) continue;
+      for (bool mixed : {false, true}) {
+        std::array<uint32_t, TEXT_Q8_ARGMAX_ROWS> masks{};
+        for (uint32_t r = 0; r < n; ++r) masks[r] = r % 2 ? TEXT_ALLOW_ALL : TEXT_ALLOW_END | TEXT_ALLOW_END_THINK;
+        std::fill_n(winners, rows, UINT_MAX);
+        CommandGraph greedy;
+        ht.projectArgmax(greedy, matrix, x, ids, n, mixed ? 0u : TEXT_ALLOW_ALL, masks);
+        require(greedy.dispatches().size() == 2, "greedy Q8 head materialized logits");
+        static_cast<void>(backend.submitCommandAsync(greedy.dispatches()).wait());
+        for (uint32_t r = 0; r < n; ++r) {
+          const auto *scores = out + r * outputs;
+          const auto best = mixed && masks[r] != TEXT_ALLOW_ALL
+                                ? (scores[2] >= scores[35] ? 2u : 35u)
+                                : static_cast<uint32_t>(std::max_element(scores, scores + outputs) - scores);
+          require(winners[r] == best, "fused Q8 argmax disagrees with masked verify logits");
+        }
+        require(winners[n] == UINT_MAX, "fused argmax wrote padded rows");
+      }
     }
   }
 }
@@ -1133,37 +1280,27 @@ void multiRequestKernels(MetalBackend &backend) {
       require(!std::memcmp(ref2Bf.contents(), fused2Bf.contents(), r * o2 * 2), "split3 out2 mismatch");
     }
   }
-  // Verify Q8_0 trunk projections (r1..r8, Relu2, Add, split3, m16, m64, generic)
-  // against dequantized BF16 reference.
+  // Verify Q8_0 trunk projections (r1..r8, Relu2, Add, split3, m16, m32, m64, generic).
   {
     constexpr uint32_t maxRows = 64u, in = 128u, o0 = 64u, o1 = 64u, o2 = 64u, totalOut = o0 + o1 + o2;
     splash::ops::HybridText ht(backend, maxRows, 64);
     const auto x = sharedBuffer(backend, maxRows * in * 2);
     const auto codes = sharedBuffer(backend, totalOut * in);
     const auto scales = sharedBuffer(backend, totalOut * (in / 32u) * 2);
-    const auto deqBf = sharedBuffer(backend, totalOut * in * 2);
     for (uint32_t i = 0; i < maxRows * in; ++i) bits(x)[i] = roundBfloat16(float(int(rng() % 31) - 15) / 16.0F);
     auto *cPtr = static_cast<int8_t *>(codes.contents());
     auto *sPtr = bits(scales);
-    auto *dPtr = bits(deqBf);
     for (uint32_t o = 0; o < totalOut; ++o) {
       for (uint32_t b = 0; b < in / 32u; ++b) {
         const float sc = float(1 + int(rng() % 8)) / 128.0F;
-        const uint16_t bfSc = roundBfloat16(sc);
-        sPtr[o * (in / 32u) + b] = bfSc;
-        const float fsc = widenBfloat16(bfSc);
-        for (uint32_t k = 0; k < 32u; ++k) {
-          const int8_t q = static_cast<int8_t>(int(rng() % 255) - 127);
-          cPtr[o * in + b * 32u + k] = q;
-          dPtr[o * in + b * 32u + k] = roundBfloat16(float(q) * fsc);
-        }
+        sPtr[o * (in / 32u) + b] = roundBfloat16(sc);
+        for (uint32_t k = 0; k < 32u; ++k)
+          cPtr[o * in + b * 32u + k] = static_cast<int8_t>(int(rng() % 255) - 127);
       }
     }
     const splash::ops::TextMatrix q8All{codes, totalOut, in, scales};
-    const splash::ops::TextMatrix bfAll{deqBf, totalOut, in};
     const splash::ops::TextMatrix q8Part{backend.view(codes, 0, o0 * in), o0, in,
                                          backend.view(scales, 0, o0 * (in / 32u) * 2)};
-    const splash::ops::TextMatrix bfPart{backend.view(deqBf, 0, o0 * in * 2), o0, in};
     const auto yRef = sharedBuffer(backend, maxRows * totalOut * 2);
     const auto yQ8 = sharedBuffer(backend, maxRows * totalOut * 2);
     auto checkExact = [&](const MetalBuffer &got, uint32_t rows, uint32_t outCols, uint32_t mode,
@@ -1171,15 +1308,16 @@ void multiRequestKernels(MetalBackend &backend) {
       const auto *pg = bits(got);
       const auto *px = bits(x);
       const auto *pa = addInit ? bits(*addInit) : nullptr;
+      // Only the MPP tiles stage dequantized weights in BF16. These dyadic
+      // inputs sum exactly in FP32, including the scalar and generic paths.
+      const bool tiled = rows > 8 && outCols % 64 == 0;
       for (uint32_t row = 0; row < rows; ++row) {
         for (uint32_t o = 0; o < outCols; ++o) {
           float acc = 0.0F;
-          for (uint32_t b = 0; b < in / 32u; ++b) {
-            const float fsc = widenBfloat16(sPtr[o * (in / 32u) + b]);
-            float bdot = 0.0F;
-            for (uint32_t k = 0; k < 32u; ++k)
-              bdot += widenBfloat16(px[row * in + b * 32u + k]) * float(cPtr[o * in + b * 32u + k]);
-            acc += bdot * fsc;
+          for (uint32_t k = 0; k < in; ++k) {
+            const uint32_t i = o * in + k;
+            const float weight = float(cPtr[i]) * widenBfloat16(sPtr[i / 32u]);
+            acc += widenBfloat16(px[row * in + k]) * (tiled ? widenBfloat16(roundBfloat16(weight)) : weight);
           }
           float expected = widenBfloat16(roundBfloat16(acc));
           if (mode == 1u) {
@@ -1189,8 +1327,8 @@ void multiRequestKernels(MetalBackend &backend) {
             expected = widenBfloat16(roundBfloat16(widenBfloat16(pa[row * outCols + o]) + expected));
           }
           const float actual = widenBfloat16(pg[row * outCols + o]);
-          const float tol = (rows >= 9u ? 0.08F : 0.004F) + (rows >= 9u ? 0.015F : 0.008F) * std::abs(expected);
-          if (std::abs(actual - expected) > tol) {
+          const float tol = mode == 1u ? 0.004F + 0.008F * std::abs(expected) : 0.0F;
+          if (!(std::abs(actual - expected) <= tol)) {
             std::cerr << msg << ": r=" << rows << " (" << row << "," << o << ") exp=" << expected
                       << " got=" << actual << " diff=" << std::abs(actual - expected) << "\n";
             require(false, msg);
@@ -1198,13 +1336,18 @@ void multiRequestKernels(MetalBackend &backend) {
         }
       }
     };
-    // Test r1, r4, r5, r8, m16 (13 rows), m64 (37 rows)
-    for (uint32_t r : {1u, 4u, 5u, 8u, 13u, 37u}) {
+    for (uint32_t r : {1u, 4u, 5u, 8u, 13u, 17u, 32u, 33u, 37u, 48u, 63u, 64u}) {
       CommandGraph g;
       ht.project(g, q8All, x, yQ8, r);
+      if (r > 32)
+        require(g.dispatches().back().pipelineName == "text_project_q8_m64" && g.dispatches().back().threadgroups.y == 1,
+                "wide verify reread the Q8 matrix");
       static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
-      checkExact(yQ8, r, totalOut, 0u, nullptr, "Q8 projection diverged from FP32 reference");
+      checkExact(yQ8, r, totalOut, 0u, nullptr, "Q8 projection diverged from CPU reference");
     }
+    CommandGraph narrow;
+    ht.project(narrow, q8All, backend.view(x, 0, 48 * in * 2), yQ8, 37);
+    require(narrow.dispatches().back().pipelineName == "text_project_q8_m16", "M64 overran an unpadded input");
     // Test Q8 Relu2, Add, split3 on r3 and r7
     const auto aInit = sharedBuffer(backend, 8 * o0 * 2);
     const auto aQ8 = sharedBuffer(backend, 8 * o0 * 2);
@@ -1743,6 +1886,118 @@ void attentionSplitBoundaryParity(MetalBackend &backend, bool int8Index) {
     ++tiles;
   }
   require(mqa == 1 && selected == 31 && tiles == (int8Index ? 2u : 1u), "wrong long-context verify tiling");
+
+  // Compare every non-contiguous path, including an anchor immediately
+  // before the dense/sparse transition. Reverse the physical page order.
+  constexpr std::array<splash::ops::TreeRow, 8> tree{{
+      {1, SPLASH_TREE_ROOT, 0}, {3, 0, 1}, {5, 0, 1}, {11, 1, 2},
+      {19, 1, 2}, {37, 2, 2}, {75, 3, 3}, {165, 5, 3},
+  }};
+  const auto reversed = sharedBuffer(backend, kLanePages * 4);
+  for (uint32_t i = 0; i < kLanePages; ++i) static_cast<uint32_t *>(reversed.contents())[i] = kLanePages - 1 - i;
+  const auto stagedBuffer = [&](const MetalBuffer &src) {
+    auto dst = sharedBuffer(backend, src.sizeBytes() / kTotalCtx * (kTotalCtx + 16));
+    std::memcpy(dst.contents(), src.contents(), src.sizeBytes());
+    return dst;
+  };
+  SparseHistory staged{stagedBuffer(q8Cache.keys), stagedBuffer(q8Cache.keyScales),
+                       stagedBuffer(q8Cache.values), stagedBuffer(q8Cache.valueScales),
+                       stagedBuffer(q8Cache.index), stagedBuffer(q8Cache.indexScales), 16};
+  {
+    const std::array<splash::ops::AttentionLane, 4> mixed{{
+        {0, 8, 2050, reversed, tree, 8}, {8, 8, 2060, pages0}, {16, 8, 2080, pages1}, {24, 8, 2100, pages0},
+    }};
+    CommandGraph verify;
+    ht.attention(verify, w, staged, mixed);
+    bool linear = false, branched = false;
+    for (const auto &step : verify.dispatches()) {
+      if (step.pipelineName == (int8Index ? "sparse_token_scores_verify_i8" : "sparse_token_scores_verify"))
+        linear = step.threadgroups.y == 6;
+      if (step.pipelineName == (int8Index ? "sparse_token_scores_batch_i8" : "sparse_token_scores_batch"))
+        branched = step.threadgroups.y == 8;
+    }
+    require(linear && branched, "tree suffixes disabled shared linear scores or escaped into a linear run");
+  }
+  if (int8Index) {
+    // Only inspect dispatches. Reuse the BF16 fixture storage as separate
+    // code and scale planes for the four projections with the same input.
+    auto q8 = w;
+    for (auto *m : {&q8.k, &q8.v, &q8.indexK, &q8.q}) {
+      const auto size = uint64_t{m->inputs} * m->outputs;
+      *m = {backend.view(m->values, 0, size), m->outputs, m->inputs,
+            backend.view(m->values, size, size / 16)};
+    }
+    CommandGraph prefill;
+    ht.attention(prefill, q8, staged, 0, 64);
+    uint32_t quantized = 0, readers = 0;
+    MetalBuffer codes, scales;
+    for (const auto &step : prefill.dispatches()) {
+      if (step.pipelineName == "text_quantize_x_per64") {
+        ++quantized;
+        codes = step.buffers[1].buffer;
+        scales = step.buffers[2].buffer;
+      } else if (step.pipelineName == "text_project_q8_int8") {
+        require(step.buffers[0].buffer.sameView(codes) && step.buffers[1].buffer.sameView(scales),
+                "sparse projection consumed another quantized input");
+        ++readers;
+      }
+    }
+    require(quantized == 1 && readers == 4, "sparse input was not quantized exactly once");
+  }
+  auto samePages = [&] {
+    for (auto field : {&SparseHistory::keys, &SparseHistory::keyScales, &SparseHistory::values,
+                       &SparseHistory::valueScales, &SparseHistory::index, &SparseHistory::indexScales}) {
+      const auto &ar = q8Cache.*field;
+      if (std::memcmp(ar.contents(), (staged.*field).contents(), ar.sizeBytes())) return false;
+    }
+    return true;
+  };
+  for (const auto pass : {SparsePass::Target, SparsePass::Prediction}) {
+    for (uint32_t pos : {kPage - 2, SPARSE_KEYS - 2, SPARSE_KEYS + kPage - 2}) {
+      splash::ops::AttentionLane branch{0, 8, pos, reversed, tree, 8};
+      std::memcpy(ht.input.contents(), inRows.contents(), inRows.sizeBytes());
+      CommandGraph verify;
+      ht.attention(verify, w, staged, {&branch, 1}, pass);
+      static_cast<void>(backend.submitCommandAsync(verify.dispatches()).wait());
+      require(samePages(), "speculative KV escaped into the paged pool");
+      const std::vector<uint16_t> outputs(bits(ht.update), bits(ht.update) + tree.size() * WIDE_WIDTH);
+      if (pass == SparsePass::Prediction) ++branch.position; // Predictor key k occupies physical slot k+1.
+      for (uint32_t terminal = 0; terminal < tree.size(); ++terminal) {
+        for (uint32_t r = 0; r <= terminal; ++r) {
+          if (!(tree[terminal].ancestors & (1u << r))) continue;
+          std::memcpy(ht.input.contents(), bits(inRows) + r * WIDE_WIDTH, WIDE_WIDTH * 2);
+          const splash::ops::AttentionLane ar{0, 1, pos + tree[r].depth, reversed};
+          CommandGraph one;
+          ht.attention(one, w, q8Cache, {&ar, 1}, pass);
+          static_cast<void>(backend.submitCommandAsync(one.dispatches()).wait());
+          require(!std::memcmp(outputs.data() + r * WIDE_WIDTH, ht.update.contents(), WIDE_WIDTH * 2),
+                  "tree sparse attention differs from its AR path");
+        }
+        staged.commit(branch, terminal);
+        require(samePages(), "accepted-path KV, scales or index differs from AR");
+      }
+    }
+  }
+
+  // Cache-only MTP pairs a child token with its parent's target readout,
+  // including the anchor's predecessor outside the verification block.
+  const auto ids = sharedBuffer(backend, tree.size() * 4), packed = sharedBuffer(backend, tree.size() * 4);
+  auto *tokens = static_cast<uint32_t *>(ids.contents());
+  std::iota(tokens, tokens + tree.size(), 1000u);
+  const auto meta = sharedBuffer(backend, 16);
+  const std::array<uint32_t, 4> range{0, 0, 8, 0};
+  std::memcpy(meta.contents(), range.data(), 16);
+  const auto prev = zeros(backend, WIDE_WIDTH * 2);
+  const splash::ops::AttentionLane branch{0, 8, 0, reversed, tree, 8};
+  CommandGraph pack;
+  ht.packMtpCacheRows(pack, ids, inRows, prev, meta, packed, ht.shortcut, 8, {&branch, 1});
+  static_cast<void>(backend.submitCommandAsync(pack.dispatches()).wait());
+  for (uint32_t r = 0; r < tree.size(); ++r) {
+    const auto *parent = r ? bits(inRows) + tree[r].parent * WIDE_WIDTH : bits(prev);
+    require(static_cast<uint32_t *>(packed.contents())[r] == tokens[r] &&
+                !std::memcmp(bits(ht.shortcut) + r * WIDE_WIDTH, parent, WIDE_WIDTH * 2),
+            "predictor rebuild paired a token with the wrong parent");
+  }
 }
 
 void streamedExperts(MetalBackend &backend) {
@@ -2267,7 +2522,7 @@ void streamedExperts(MetalBackend &backend) {
 // scratch and ordered route reduction.
 void verifyInt8Prefill(MetalBackend &backend, const std::filesystem::path &directory) {
   using splash::model::NemoChonk;
-  NemoChonk model(backend, directory, 256, 256, 0, 1, true, {}, std::nullopt, 1, true);
+  NemoChonk model(backend, directory, 256, 256, 0, 1, NemoTrunk::Q8, {}, std::nullopt, 1, true);
   model.preparePipelines();
   backend.beginServing();
   const auto before = backend.pipelinesCreatedWhileServing();
@@ -2288,7 +2543,7 @@ void verifyInt8Prefill(MetalBackend &backend, const std::filesystem::path &direc
 void verifyMixedBatch(MetalBackend &backend, const std::filesystem::path &directory, uint64_t expertBytes) {
   using splash::model::NemoChonk;
   constexpr uint32_t rows = 16;
-  NemoChonk model(backend, directory, 256, rows, 0, 2, true, {expertBytes, expertBytes});
+  NemoChonk model(backend, directory, 256, rows, 0, 2, NemoTrunk::Q8, {expertBytes, expertBytes});
   model.preparePipelines();
   backend.beginServing();
   const auto warmPipelines = backend.pipelinesCreatedWhileServing();
@@ -2391,6 +2646,48 @@ void verifyMixedBatch(MetalBackend &backend, const std::filesystem::path &direct
     model.commit(0);
   }
 
+  // Commit a non-spine leaf, then compare its state, next logits and the
+  // following MTP prediction with a fresh sequential run of that path.
+  {
+    model.reset(true);
+    static_cast<void>(model.append(token));
+    NemoChonk::DraftOptions options{};
+    options.allowMask = TEXT_ALLOW_MASKED;
+    options.invTemperature = 1.0F;
+    options.tree = splash::model::MtpTree::build(
+        {{{0.63F, 0.24F, 0.10F}, {0.60F, 0.32F, 0.05F}, {0.75F, 0.15F, 0.10F}}}, 3);
+    const NemoChonk::LaneSubmit request{0, token, true, first, options.tree.count - 1, options};
+    static_cast<void>(model.submitBatch({&request, 1}, {}, NemoChonk::Phase::Decode).wait());
+    constexpr uint32_t terminal = 5;
+    std::vector<uint32_t> accepted{token[0]};
+    for (uint32_t r = 1; r < options.tree.count; ++r) {
+      const auto dist = model.proposalDist(options.tree.rows[r].depth - 1);
+      require(dist.candidates.size() > options.tree.ranks[r] && dist.token == dist.candidates.front() &&
+                  model.proposal(r - 1) == dist.candidates[options.tree.ranks[r]],
+              "tree packing did not use the selected rescore rank");
+      if (options.tree.rows[terminal].ancestors & (1u << r)) accepted.push_back(model.proposal(r - 1));
+    }
+    model.commit(terminal);
+    require(model.length() == 1 + accepted.size() && accepted.size() == 3, "terminal row used as accepted length");
+    std::vector<uint8_t> branch(model.snapshotBytes()), ar(model.snapshotBytes());
+    model.captureState(0, branch);
+    const std::vector<float> logits(model.logits().begin(), model.logits().end());
+    auto continuation = [&] {
+      const NemoChonk::LaneSubmit next{0, token, true, first, 1};
+      static_cast<void>(model.submitBatch({&next, 1}, {}, NemoChonk::Phase::Decode).wait());
+      const auto id = model.proposal(0);
+      model.commit(0);
+      return id;
+    };
+    const auto next = continuation();
+    model.reset(true);
+    static_cast<void>(model.append(token));
+    for (auto id : accepted) static_cast<void>(model.append({&id, 1}));
+    model.captureState(0, ar);
+    require(branch == ar && std::ranges::equal(logits, model.logits()), "tree terminal differs from sequential AR");
+    require(continuation() == next, "accepted-path predictor KV differs from AR");
+  }
+
   // Cached KV pages must survive idle weight release and restore intact so
   // prefix-cache hits produce identical next-token logits afterward.
   {
@@ -2429,7 +2726,7 @@ void verifyMixedBatch(MetalBackend &backend, const std::filesystem::path &direct
   // sequential single-chunk prefill bit-exact on logits, MTP continuation, and
   // multi-lane chunk splits.
   {
-    NemoChonk grouped(backend, directory, 256, rows, 0, 2, true, {expertBytes, expertBytes}, std::nullopt, 3u);
+    NemoChonk grouped(backend, directory, 256, rows, 0, 2, NemoTrunk::Q8, {expertBytes, expertBytes}, std::nullopt, 3u);
     grouped.preparePipelines();
     const uint32_t pages0[] = {0, 1, 2};
     const uint32_t pages1[] = {3, 4, 5};
@@ -2534,7 +2831,7 @@ void verifyMixedBatch(MetalBackend &backend, const std::filesystem::path &direct
 void verifyThinkingBudget(MetalBackend &backend, const std::filesystem::path &directory) {
   using splash::model::ResidentDecoder;
   const auto floor = ResidentDecoder::minimumExpertMemoryBytes();
-  ResidentDecoder decoder(backend, directory, 256, 0, 2, true, {floor, floor});
+  ResidentDecoder decoder(backend, directory, 256, 0, 2, NemoTrunk::Q8, {floor, floor});
   constexpr uint32_t think = 34, close = 35;
   const uint32_t prompt[] = {1, 3, 2048, 4, think};
   const uint32_t pages[] = {0, 1};
@@ -2701,7 +2998,7 @@ void verifyThinkingBudget(MetalBackend &backend, const std::filesystem::path &di
   // decoder Metal allocations and cleanly restore prefill/decode/MTP.
   {
     const uint64_t beforeFull = backend.memoryStats().allocatedBytes;
-    ResidentDecoder fullDec(backend, directory, 256, 0, 1, true, {floor, floor});
+    ResidentDecoder fullDec(backend, directory, 256, 0, 1, NemoTrunk::Q8, {floor, floor});
     splash::engine::KvPool pool(fullDec, fullDec.pageCount());
     splash::engine::Cache cache(pool, nullptr, {});
     struct LocalKvMemory final : splash::model::WeightMemory {
@@ -2807,7 +3104,7 @@ void verifyExternalDFlash(MetalBackend &backend, const std::filesystem::path &na
   // 1. Ground-truth greedy sequence via direct 1-row ResidentDecoder (no external draft).
   std::vector<uint32_t> refTokens;
   {
-    ResidentDecoder ref(backend, nanoDir, 256, 0, 1, true, {floor, floor});
+    ResidentDecoder ref(backend, nanoDir, 256, 0, 1, NemoTrunk::Q8, {floor, floor});
     splash::ModelRequest req{};
     req.id = 1;
     req.prompt = prompt;
@@ -2837,7 +3134,7 @@ void verifyExternalDFlash(MetalBackend &backend, const std::filesystem::path &na
   }
   // 2. External DFlash2 ResidentDecoder: greedy parity + prefix snapshot/restore + sampled.
   {
-    ResidentDecoder dec(backend, nanoDir, 256, 0, 2, true, {floor, floor}, draftDir);
+    ResidentDecoder dec(backend, nanoDir, 256, 0, 2, NemoTrunk::Q8, {floor, floor}, draftDir);
     const uint32_t pages0[] = {0, 1, 2, 3};
     const uint32_t pages1[] = {4, 5, 6, 7};
     // 2a. Greedy decode + snapshot at prompt boundary.
@@ -2968,7 +3265,7 @@ void verifyExternalDFlash(MetalBackend &backend, const std::filesystem::path &na
     constexpr uint32_t kRows = 16;
     const uint32_t pages0[] = {0, 1, 2, 3};
     const uint32_t pages1[] = {4, 5, 6, 7};
-    NemoChonk grouped(backend, nanoDir, 256, kRows, 0, 2, true, {floor, floor}, draftDir, 3u);
+    NemoChonk grouped(backend, nanoDir, 256, kRows, 0, 2, NemoTrunk::Q8, {floor, floor}, draftDir, 3u);
     grouped.preparePipelines();
     std::vector<uint32_t> prompt40(40u);
     for (uint32_t i = 0; i < 40u; ++i) prompt40[i] = prompt[i % prompt.size()];
@@ -3112,6 +3409,7 @@ void proxyDraftHeadAndFusedRoutes(MetalBackend &backend) {
   plantRow(1600u, 2u, 0.14f); // fallback base winner for row 2 before dynamic pack
   plantRow(1700u, 3u, 0.20f); // peak for sampled row 3
   plantRow(1701u, 3u, 0.19f); // close runner-up for sampled row 3
+  plantRow(1702u, 3u, 0.18f);
 
   // Also construct a split Q8_0 copy of the same head.
   const auto q8Codes = sharedBuffer(backend, uint64_t{kVocab} * WIDE_WIDTH);
@@ -3174,7 +3472,7 @@ void proxyDraftHeadAndFusedRoutes(MetalBackend &backend) {
     rp[0] = TextDraftRowParams{TEXT_ALLOW_MASKED, 0.0f, 0u, 0u, 0u, {0u, 0u, 0u}};
     rp[1] = TextDraftRowParams{TEXT_ALLOW_MASKED, 0.0f, 0u, 0u, 0u, {0u, 0u, 0u}};
     rp[2] = TextDraftRowParams{TEXT_ALLOW_MASKED, 0.0f, 0u, 0u, 0u, {0u, 0u, 0u}};
-    rp[3] = TextDraftRowParams{TEXT_ALLOW_MASKED, 1.0f, 12345u, 6789u, 0u, {0u, 0u, 0u}};
+    rp[3] = TextDraftRowParams{TEXT_ALLOW_MASKED, 0.05f, 0u, 0u, 0u, {0u, 0u, 0u}};
     {
       CommandGraph g;
       ht.proposeProxy(g, head, proxy, xBuf, rowParams, idsOut, distOut, 4u);
@@ -3195,6 +3493,25 @@ void proxyDraftHeadAndFusedRoutes(MetalBackend &backend) {
         if (d.ids[i] == d.token) found = true;
       }
       require(found && std::abs(sum - 1.0) < 1e-4, "proxy sampled distribution not normalized");
+      const auto chain = d;
+      require(chain.count > 3 && chain.token != 1700, "fixture did not sample a non-greedy spine");
+      const auto targets = zeros(backend, 4 * 4);
+      CommandGraph tree;
+      ht.proposeProxy(tree, head, proxy, xBuf, rowParams, idsOut, distOut, 4u, 1u << 3);
+      ht.packVerifyIds(tree, distOut, targets, TextVerifyRows{3, {{1, 3, 0}, {3, 3, 1}, {2, 3, 2}}});
+      static_cast<void>(backend.submitCommandAsync(tree.dispatches()).wait());
+      require(d.count == chain.count && d.token == chain.token && d.ids[0] == d.token && ids[3] == d.token,
+              "sampled tree changed the chain draw or truncated its distribution");
+      for (uint32_t i = 0; i < chain.count; ++i) {
+        const auto *match = std::find(d.ids, d.ids + d.count, chain.ids[i]);
+        require(match != d.ids + d.count && d.probs[match - d.ids] == chain.probs[i],
+                "ranking siblings changed the proposal distribution");
+      }
+      require(d.ids[1] == 1700 && d.ids[2] == (d.token == 1701 ? 1702u : 1701u),
+              "ranked alternatives included the sampled spine or skipped a better leaf");
+      const auto *out = static_cast<const uint32_t *>(targets.contents());
+      require(!out[0] && out[1] == d.token && out[2] == d.ids[2] && out[3] == d.ids[1],
+              "tree packing reordered proposals");
     }
 
     // Draft row 2 belongs to lane 1, independent of its place in this batch.
@@ -3208,7 +3525,7 @@ void proxyDraftHeadAndFusedRoutes(MetalBackend &backend) {
     {
       CommandGraph g;
       ht.packProxyRows(g, head, proxy, pairs, 1u, false, 0u);
-      ht.proposeProxy(g, head, proxy, xBuf, rowParams, idsOut, distOut, 4u);
+      ht.proposeProxy(g, head, proxy, xBuf, rowParams, idsOut, distOut, 4u, 1u << 3);
       static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
       const auto *ids = static_cast<const uint32_t *>(idsOut.contents());
       require(ids[0] == 2u, "proxy unmasked row 0 missed kEnd winner");
@@ -3229,7 +3546,7 @@ void proxyDraftHeadAndFusedRoutes(MetalBackend &backend) {
 void sizingAndStepScratch(MetalBackend &backend) {
   using splash::model::NemoChonk;
   using splash::ops::Pixtral;
-  constexpr splash::model::NemoLayout q8{.q8Trunk = true};
+  constexpr splash::model::NemoLayout q8{.trunk = NemoTrunk::Q8};
   for (bool int8 : {false, true}) {
     const uint64_t scoreBytes = splash::ops::HybridText::scoreBytes(4096, 1048576, int8);
     require(scoreBytes == ((int8 ? 64ULL : 256ULL) << 20), "incorrect long-context sparse score budget");
@@ -3238,7 +3555,7 @@ void sizingAndStepScratch(MetalBackend &backend) {
                 NemoChonk::pageBytes({.int8Activations = int8}) == 9u * layerPage,
             "incorrect index scale or predictor page size");
     for (bool external : {false, true}) {
-      const splash::model::NemoLayout noMtp{.q8Trunk = true, .hasPredictor = external, .int8Activations = int8};
+      const splash::model::NemoLayout noMtp{.trunk = NemoTrunk::Q8, .hasPredictor = external, .int8Activations = int8};
       const auto bytes = [&](uint32_t context) {
         return NemoChonk::nonExpertBytes(context, 1u, noMtp, external);
       };
@@ -3598,7 +3915,7 @@ void verifyStagedImages(MetalBackend &backend, const std::filesystem::path &dire
   using splash::model::ResidentDecoder;
   if (!std::filesystem::exists(directory.parent_path() / "vision")) return;
   const auto floor = ResidentDecoder::minimumExpertMemoryBytes();
-  ResidentDecoder decoder(backend, directory, 256, 64, 1, true, {floor, floor});
+  ResidentDecoder decoder(backend, directory, 256, 64, 1, NemoTrunk::Q8, {floor, floor});
   // Two images of 2x2 merged tokens, a separator after each row.
   const uint32_t prompt[] = {1, 3, 10, 10, 12, 10, 10, 13, 2048, 10, 10, 12, 10, 10, 13, 4};
   constexpr uint32_t split = 9, end = std::size(prompt);
@@ -3693,6 +4010,8 @@ int main(int argc, char **argv) {
       verifyThinkingBudget(backend, argv[2]);
       verifyStagedImages(backend, argv[2]);
     }
+    // Let real-model warmup checks see a cold Q6 pipeline cache first.
+    q6Projections(backend);
     // The final source-change test intentionally fails a host step, which
     // marks that backend unhealthy. Keep it separate from other commands.
     MetalBackend streamedBackend(argv[1]);

@@ -145,7 +145,7 @@ OPTIONS = {
     ),
     "--weights": values(
         "--weights",
-        {"original": "original", "auto": "auto"},
+        {"original": "original", "auto": "auto", "q6": "q6"},
         ("", "q8", "published", "16bit", "bf16"),
     ),
     "--kv-format": values(
@@ -405,6 +405,10 @@ class ServeOptionsTests(unittest.TestCase):
         command = api._native_command(args, args.model_root)
         self.assertEqual(command[3:6], ["1048576", "auto", "0"])
         self.assertNotIn("--activations", command)
+        args = api.parse_args([*SERVER_ARGS, "--weights", "q6"])
+        api._resident_options(args)
+        native = api._native_command(args, args.model_root)
+        self.assertEqual(native[native.index("--weights") + 1], "q6")
         for mode in ("auto", "bf16"):
             args = api.parse_args([*SERVER_ARGS, "--activations", mode])
             api._resident_options(args)

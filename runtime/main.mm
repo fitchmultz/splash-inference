@@ -133,7 +133,7 @@ void printUsage(std::string_view executable) {
       " [--max-image-patches PATCHES] [--max-video-bytes BYTES] [--persistent-cache on|off] [--cache-dir DIRECTORY]"
       " [--max-cache-disk-writes BYTES] [--cache-history-spacing TOKENS]"
       " [--idle-release SECONDS|off] [--idle-sleep prevent|allow] [--ane on|off] [--ane-calibration again]"
-      " [--activations auto|bf16] [--weights original|auto] [--relaunch-context TOKENS]"
+      " [--activations auto|bf16] [--weights original|auto|q6] [--relaunch-context TOKENS]"
       " [--ple-memory BYTES|auto|off] [--ple-file-cache on|off|auto]"
       " [--expert-memory BYTES|auto|off] [--expert-file-cache on|off] [--sparse-kv-memory BYTES|auto]"
       " [--kv-spill always] [--verify-rows auto|all]"
@@ -245,7 +245,7 @@ int refuseStart(engine::FdTransport &transport, std::string_view executable) {
 // Single-sequence targets own their KV extent and state. They share the
 // native scheduler, framing, command control and memory admission with
 // targets whose external draft and paged state need a full resource plan.
-int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &transport) {
+int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &transport, model::NemoTrunk trunk) {
   using namespace engine;
   auto &resources = config.resources;
   auto &core = config.nativeLoop.engine;
@@ -264,9 +264,13 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   governor.setPressure(resources.memoryPressure());
   auto admit = governor.allocationAdmission();
   std::unique_ptr<ResidentModel> target;
-  const bool quantizeTrunk = resources.weights == model::gguf::Float16Weights::Q8_0;
   auto layout = ResidentModel::weightLayout(resources.modelRoot / "target");
-  layout.q8Trunk |= quantizeTrunk;
+  if (trunk != model::NemoTrunk::Bf16) layout.trunk = trunk;
+  logLine("Runtime precision: weights ",
+          trunk == model::NemoTrunk::Q6 ? "q6, Q6_G32 target projections with a BF16 sparse index"
+          : trunk == model::NemoTrunk::Q8 ? "auto, 16-bit projections as Q8_0"
+                                         : "original, as their files store them",
+          " (--weights)");
   layout.int8Activations = resources.int8Activations.value_or(ops::Int8Activations::On) == ops::Int8Activations::On &&
                            device.gpuClass() >= GpuClass::Apple10;
   const auto draftPath = resources.modelRoot / "draft";
@@ -320,7 +324,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
         ResidentModel::requiredBytes(context, lanes, layout, startupExpertBytes, externalDraft, core.maxImagePatches);
     const auto result = admit(bytes, [&] {
       target = std::make_unique<ResidentModel>(backend, resources.modelRoot / "target", context, core.maxImagePatches,
-                                               lanes, quantizeTrunk, expertStreaming, draftDir, admit,
+                                               lanes, trunk, expertStreaming, draftDir, admit,
                                                layout.int8Activations);
     });
     if (!result)
@@ -438,7 +442,7 @@ int serveNative(int argc, char **argv) {
       config.resources.cancelled = [&] { return transport.shutdownRequested(); };
       if (arguments.preventIdleSleep)
         config.nativeLoop.holdingRequests = [&](bool held) { idleSleep.hold(held); };
-      if (arguments.residentTarget) return serveResident(std::move(config), transport);
+      if (arguments.residentTrunk) return serveResident(std::move(config), transport, *arguments.residentTrunk);
       try {
         runtime = engine::ServingRuntime::start(std::move(config), transport.outputSink(),
                                                 [&transport] { return transport.maxTickMilliseconds(); });

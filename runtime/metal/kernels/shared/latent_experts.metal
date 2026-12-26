@@ -242,11 +242,32 @@ TEXT_PROJECT_SPLIT3(text_project_bf16_split3_r7, 7)
 TEXT_PROJECT_SPLIT3(text_project_bf16_split3_r8, 8)
 
 // ============================================================================
-// Opt-in Q8_0 trunk projections (--weights auto): symmetric block-32 int8 codes
-// with BF16 scales (1.0625 B/weight, <0.06% rel RMSE vs BF16).
+// Block-32 trunk projections. Q8 stores signed bytes. Q6 stores the high
+// six bits of each signed byte in three words, with the fourth quad split
+// across their low bits. Fold the factor of four into the block scale.
 // Unpacks 8 weights (2x char4) per step and reuses them in registers across all
 // live rows (and loads each x quad once across dual columns) to avoid spill.
 // ============================================================================
+
+template<bool Q6, class Byte>
+inline uint4 text_weight_chunk(device const Byte *codes, ulong at, ulong chunks) {
+  if constexpr (!Q6) return reinterpret_cast<device const uint4 *>(codes)[at];
+  const uint2 ab = reinterpret_cast<device const uint2 *>(codes)[at];
+  const uint c = reinterpret_cast<device const uint *>(codes + chunks * 8u)[at];
+  constexpr uint lo = 0x03030303u, hi = 0xfcfcfcfcu;
+  return uint4(ab.x & hi, ab.y & hi, c & hi,
+               ((ab.x & lo) << 2) | ((ab.y & lo) << 4) | ((c & lo) << 6));
+}
+
+template<bool Q6, class ScaleT>
+inline float text_weight_scale(ScaleT s) {
+  return float(s) * (Q6 ? 0.25f : 1.0f);
+}
+
+// Snapshot Q6 dimensions once per thread. On g17s promoting the plane
+// offsets into the uniform program otherwise spills 32 invariant bytes.
+template<bool Q6>
+using TextQuantArgs = conditional_t<Q6, volatile TextProjectionParams, TextProjectionParams>;
 
 inline float q8_dot_block(device const uint4 *xq, uint4 w_lo, uint4 w_hi) {
   float s = 0.0f;
@@ -261,8 +282,8 @@ inline float q8_dot_block(device const uint4 *xq, uint4 w_lo, uint4 w_hi) {
   return s;
 }
 
-template<uint Rows, class ScaleT, class Store>
-inline void text_project_q8_dual_fn(device const bfloat *x, device const uchar *codes, device const ScaleT *scales,
+template<uint Rows, bool Q6 = false, class ScaleT, class Store>
+inline void text_project_quant_dual(device const bfloat *x, device const uchar *codes, device const ScaleT *scales,
                                     uint inputs, uint outputs, uint group, uint lane, uint sg, Store store) {
   const uint col0 = (group * 4u + sg) * 2u;
   if (col0 >= outputs) return;
@@ -270,16 +291,18 @@ inline void text_project_q8_dual_fn(device const bfloat *x, device const uchar *
   const uint blocks = inputs / 32u;
   const uint row_quads = blocks * 4u;
   device const uint4 *xb = reinterpret_cast<device const uint4 *>(x);
-  device const uint4 *w0 = reinterpret_cast<device const uint4 *>(codes + ulong(col0) * inputs);
-  device const uint4 *w1 = has1 ? reinterpret_cast<device const uint4 *>(codes + ulong(col0 + 1u) * inputs) : w0;
+  const ulong chunks = ulong(outputs) * blocks * 2u;
+  const ulong w0 = ulong(col0) * blocks * 2u, w1 = has1 ? w0 + blocks * 2u : w0;
   device const ScaleT *s0 = scales + ulong(col0) * blocks;
   device const ScaleT *s1 = has1 ? (scales + ulong(col0 + 1u) * blocks) : s0;
   float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
   float b0 = 0, b1 = 0, b2 = 0, b3 = 0;
   for (uint j = lane; j < blocks; j += 32u) {
-    const uint4 w0_lo = w0[j * 2u + 0u], w0_hi = w0[j * 2u + 1u];
-    const uint4 w1_lo = w1[j * 2u + 0u], w1_hi = w1[j * 2u + 1u];
-    const float sc0 = float(s0[j]), sc1 = float(s1[j]);
+    const uint4 w0_lo = text_weight_chunk<Q6>(codes, w0 + j * 2u, chunks);
+    const uint4 w0_hi = text_weight_chunk<Q6>(codes, w0 + j * 2u + 1u, chunks);
+    const uint4 w1_lo = text_weight_chunk<Q6>(codes, w1 + j * 2u, chunks);
+    const uint4 w1_hi = text_weight_chunk<Q6>(codes, w1 + j * 2u + 1u, chunks);
+    const float sc0 = text_weight_scale<Q6>(s0[j]), sc1 = text_weight_scale<Q6>(s1[j]);
     float da0 = 0, da1 = 0, da2 = 0, da3 = 0;
     float db0 = 0, db1 = 0, db2 = 0, db3 = 0;
     const uint q0 = j * 4u;
@@ -326,20 +349,21 @@ inline void text_project_q8_dual_fn(device const bfloat *x, device const uchar *
   if constexpr (Rows > 3u) { const float sa = simd_sum(a3), sb = simd_sum(b3); if (!lane) { store(3u, col0, sa); if (has1) store(3u, col0 + 1u, sb); } }
 }
 
-template<uint Rows, class ScaleT, class Store>
-inline void text_project_q8_single_fn(device const bfloat *x, device const uchar *codes, device const ScaleT *scales,
+template<uint Rows, bool Q6 = false, class ScaleT, class Store>
+inline void text_project_quant_single(device const bfloat *x, device const uchar *codes, device const ScaleT *scales,
                                       uint inputs, uint outputs, uint group, uint lane, uint sg, Store store) {
   const uint col = group * 4u + sg;
   if (col >= outputs) return;
   const uint blocks = inputs / 32u;
   const uint row_quads = blocks * 4u;
   device const uint4 *xb = reinterpret_cast<device const uint4 *>(x);
-  device const uint4 *w = reinterpret_cast<device const uint4 *>(codes + ulong(col) * inputs);
+  const ulong chunks = ulong(outputs) * blocks * 2u, w = ulong(col) * blocks * 2u;
   device const ScaleT *s = scales + ulong(col) * blocks;
   float a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0;
   for (uint j = lane; j < blocks; j += 32u) {
-    const uint4 w_lo = w[j * 2u + 0u], w_hi = w[j * 2u + 1u];
-    const float sc = float(s[j]);
+    const uint4 w_lo = text_weight_chunk<Q6>(codes, w + j * 2u, chunks);
+    const uint4 w_hi = text_weight_chunk<Q6>(codes, w + j * 2u + 1u, chunks);
+    const float sc = text_weight_scale<Q6>(s[j]);
     float d0 = 0, d1 = 0, d2 = 0, d3 = 0, d4 = 0, d5 = 0, d6 = 0, d7 = 0;
     const uint q0 = j * 4u;
     auto quad = [&](uint q, uint wx, uint wy) {
@@ -372,14 +396,14 @@ inline void text_project_q8_single_fn(device const bfloat *x, device const uchar
   if constexpr (Rows > 7u) { const float v = simd_sum(a7); if (!lane) store(7u, col, v); }
 }
 
-template<uint Rows, class ScaleT, class OutT, uint Ep>
-inline void text_project_q8_ep(device const bfloat *x, device const uchar *codes, device const ScaleT *scales,
-                               device OutT *y, constant TextProjectionParams &p, uint group, uint lane, uint sg) {
+template<uint Rows, class ScaleT, class OutT, uint Ep, bool Q6>
+inline void text_project_quant_ep(device const bfloat *x, device const uchar *codes, device const ScaleT *scales,
+                                  device OutT *y, TextProjectionParams p, uint group, uint lane, uint sg) {
   auto store = [&](uint r, uint c, float s) { text_store_ep<OutT, Ep>(y + ulong(r) * p.outputs + c, s); };
   if constexpr (Rows <= 4u)
-    text_project_q8_dual_fn<Rows>(x, codes, scales, p.inputs, p.outputs, group, lane, sg, store);
+    text_project_quant_dual<Rows, Q6>(x, codes, scales, p.inputs, p.outputs, group, lane, sg, store);
   else
-    text_project_q8_single_fn<Rows>(x, codes, scales, p.inputs, p.outputs, group, lane, sg, store);
+    text_project_quant_single<Rows, Q6>(x, codes, scales, p.inputs, p.outputs, group, lane, sg, store);
 }
 
 template<uint Rows, class ScaleT>
@@ -393,20 +417,22 @@ inline void text_project_q8_split3_impl(device const bfloat *x, device const uch
     else y2[ulong(r) * p.out2 + (c - split1)] = bfloat(s);
   };
   if constexpr (Rows <= 4u)
-    text_project_q8_dual_fn<Rows>(x, codes, scales, p.inputs, split1 + p.out2, group, lane, sg, store);
+    text_project_quant_dual<Rows>(x, codes, scales, p.inputs, split1 + p.out2, group, lane, sg, store);
   else
-    text_project_q8_single_fn<Rows>(x, codes, scales, p.inputs, split1 + p.out2, group, lane, sg, store);
+    text_project_quant_single<Rows>(x, codes, scales, p.inputs, split1 + p.out2, group, lane, sg, store);
 }
 
-#define TEXT_PROJECT_Q8_T(name, R, ScaleT, OutT, Ep) \
+#define TEXT_PROJECT_QUANT_T(name, R, ScaleT, OutT, Ep, Q6) \
 kernel void name(device const bfloat *x [[buffer(0)]], device const uchar *codes [[buffer(1)]], \
                  device const ScaleT *scales [[buffer(2)]], device OutT *y [[buffer(3)]], \
-                 constant TextProjectionParams &p [[buffer(4)]], uint g [[threadgroup_position_in_grid]], \
+                 constant TextQuantArgs<Q6> &args [[buffer(4)]], uint g [[threadgroup_position_in_grid]], \
                  uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { \
-  text_project_q8_ep<R, ScaleT, OutT, Ep>(x, codes, scales, y, p, g, lane, sg); }
-#define TEXT_PROJECT_Q8(name, R, OutT, Ep) \
-  TEXT_PROJECT_Q8_T(name, R, bfloat, OutT, Ep) \
-  TEXT_PROJECT_Q8_T(name##_f16, R, half, OutT, Ep)
+  const TextProjectionParams p{args.inputs, args.outputs, args.rows}; \
+  text_project_quant_ep<R, ScaleT, OutT, Ep, Q6>(x, codes, scales, y, p, g, lane, sg); }
+#define TEXT_PROJECT_QUANT(suffix, R, OutT, Ep) \
+  TEXT_PROJECT_QUANT_T(text_project_q8##suffix, R, bfloat, OutT, Ep, false) \
+  TEXT_PROJECT_QUANT_T(text_project_q8##suffix##_f16, R, half, OutT, Ep, false) \
+  TEXT_PROJECT_QUANT_T(text_project_q6##suffix##_f16, R, half, OutT, Ep, true)
 #define TEXT_PROJECT_Q8_SPLIT3_T(name, R, ScaleT) \
 kernel void name(device const bfloat *x [[buffer(0)]], device const uchar *codes [[buffer(1)]], \
                  device const ScaleT *scales [[buffer(2)]], device bfloat *y0 [[buffer(3)]], \
@@ -417,38 +443,19 @@ kernel void name(device const bfloat *x [[buffer(0)]], device const uchar *codes
 #define TEXT_PROJECT_Q8_SPLIT3(name, R) \
   TEXT_PROJECT_Q8_SPLIT3_T(name, R, bfloat) \
   TEXT_PROJECT_Q8_SPLIT3_T(name##_f16, R, half)
-TEXT_PROJECT_Q8(text_project_q8_r1, 1, bfloat, 0)
-TEXT_PROJECT_Q8(text_project_q8_r2, 2, bfloat, 0)
-TEXT_PROJECT_Q8(text_project_q8_r3, 3, bfloat, 0)
-TEXT_PROJECT_Q8(text_project_q8_r4, 4, bfloat, 0)
-TEXT_PROJECT_Q8(text_project_q8_f32_r1, 1, float, 0)
-TEXT_PROJECT_Q8(text_project_q8_f32_r2, 2, float, 0)
-TEXT_PROJECT_Q8(text_project_q8_f32_r3, 3, float, 0)
-TEXT_PROJECT_Q8(text_project_q8_f32_r4, 4, float, 0)
-TEXT_PROJECT_Q8(text_project_q8_f32_r5, 5, float, 0)
-TEXT_PROJECT_Q8(text_project_q8_f32_r6, 6, float, 0)
-TEXT_PROJECT_Q8(text_project_q8_f32_r7, 7, float, 0)
-TEXT_PROJECT_Q8(text_project_q8_f32_r8, 8, float, 0)
-TEXT_PROJECT_Q8(text_project_q8_r5, 5, bfloat, 0)
-TEXT_PROJECT_Q8(text_project_q8_r6, 6, bfloat, 0)
-TEXT_PROJECT_Q8(text_project_q8_r7, 7, bfloat, 0)
-TEXT_PROJECT_Q8(text_project_q8_r8, 8, bfloat, 0)
-TEXT_PROJECT_Q8(text_project_q8_relu2_r1, 1, bfloat, 1)
-TEXT_PROJECT_Q8(text_project_q8_relu2_r2, 2, bfloat, 1)
-TEXT_PROJECT_Q8(text_project_q8_relu2_r3, 3, bfloat, 1)
-TEXT_PROJECT_Q8(text_project_q8_relu2_r4, 4, bfloat, 1)
-TEXT_PROJECT_Q8(text_project_q8_relu2_r5, 5, bfloat, 1)
-TEXT_PROJECT_Q8(text_project_q8_relu2_r6, 6, bfloat, 1)
-TEXT_PROJECT_Q8(text_project_q8_relu2_r7, 7, bfloat, 1)
-TEXT_PROJECT_Q8(text_project_q8_relu2_r8, 8, bfloat, 1)
-TEXT_PROJECT_Q8(text_project_q8_add_r1, 1, bfloat, 2)
-TEXT_PROJECT_Q8(text_project_q8_add_r2, 2, bfloat, 2)
-TEXT_PROJECT_Q8(text_project_q8_add_r3, 3, bfloat, 2)
-TEXT_PROJECT_Q8(text_project_q8_add_r4, 4, bfloat, 2)
-TEXT_PROJECT_Q8(text_project_q8_add_r5, 5, bfloat, 2)
-TEXT_PROJECT_Q8(text_project_q8_add_r6, 6, bfloat, 2)
-TEXT_PROJECT_Q8(text_project_q8_add_r7, 7, bfloat, 2)
-TEXT_PROJECT_Q8(text_project_q8_add_r8, 8, bfloat, 2)
+#define TEXT_PROJECT_QUANT_ROW(R) \
+  TEXT_PROJECT_QUANT(_r##R, R, bfloat, 0) \
+  TEXT_PROJECT_QUANT(_f32_r##R, R, float, 0) \
+  TEXT_PROJECT_QUANT(_relu2_r##R, R, bfloat, 1) \
+  TEXT_PROJECT_QUANT(_add_r##R, R, bfloat, 2)
+TEXT_PROJECT_QUANT_ROW(1)
+TEXT_PROJECT_QUANT_ROW(2)
+TEXT_PROJECT_QUANT_ROW(3)
+TEXT_PROJECT_QUANT_ROW(4)
+TEXT_PROJECT_QUANT_ROW(5)
+TEXT_PROJECT_QUANT_ROW(6)
+TEXT_PROJECT_QUANT_ROW(7)
+TEXT_PROJECT_QUANT_ROW(8)
 TEXT_PROJECT_Q8_SPLIT3(text_project_q8_split3_r1, 1)
 TEXT_PROJECT_Q8_SPLIT3(text_project_q8_split3_r2, 2)
 TEXT_PROJECT_Q8_SPLIT3(text_project_q8_split3_r3, 3)
@@ -470,12 +477,11 @@ kernel void text_unpack_q8_f16(device const char4 *codes [[buffer(0)]], device c
   weights[i] = bfloat4(float4(codes[i]) * float(scales[i / 8]));
 }
 
-// Q8_0 MPP tile (M in {16, 64}, N=64, K=64, 4 SGs):
+// Quantized MPP tile (M in {16, 32, 64}, N=64, K=64, 4 SGs):
 // 8 KiB single-buffered BF16 weight stage + software-pipelined prefetch.
-template<ushort M, ushort N, ushort SGs, uint Ep, class ScaleT, class OutT>
-inline void text_project_q8_tile_impl(device bfloat *x, device const uchar *codes, device const ScaleT *scales,
-                                      device OutT *y, constant TextProjectionParams &p,
-                                      threadgroup bfloat *w_stage, uint2 g, uint tid) {
+template<ushort M, ushort N, ushort SGs, bool Q6 = false, class ScaleT, class Params, class Store>
+inline void text_project_quant_tile(device bfloat *x, device const uchar *codes, device const ScaleT *scales,
+                                    Params p, threadgroup bfloat *w_stage, uint2 g, uint tid, Store store) {
   const uint c0 = g.x * uint(N);
   const uint r0 = g.y * M;
   if (r0 >= p.rows || c0 >= p.outputs) return;
@@ -486,24 +492,24 @@ inline void text_project_q8_tile_impl(device bfloat *x, device const uchar *code
                                             matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroups<SGs>> op;
   auto acc = op.template get_destination_cooperative_tensor<decltype(a.template slice<64, M>(0, 0)), decltype(b), float>();
-#pragma unroll
+#pragma clang loop unroll(full)
   for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
 
   const uint col_local = tid >> 1;
   const uint half_k = tid & 1u;
   const uint blocks = p.inputs / 32u;
   const ulong row_idx = ulong(c0 + col_local);
-  device const uint4 *w_q = reinterpret_cast<device const uint4 *>(codes + row_idx * p.inputs);
+  const ulong chunks = ulong(p.outputs) * blocks * 2u, w = row_idx * blocks * 2u;
   device const ScaleT *s_row = scales + row_idx * blocks;
   threadgroup bfloat4 *dst = reinterpret_cast<threadgroup bfloat4 *>(w_stage + col_local * 64u + half_k * 32u);
   const uint steps = p.inputs / 64u;
 
-  uint4 lo = w_q[half_k * 2u + 0u];
-  uint4 hi = w_q[half_k * 2u + 1u];
+  uint4 lo = text_weight_chunk<Q6>(codes, w + half_k * 2u, chunks);
+  uint4 hi = text_weight_chunk<Q6>(codes, w + half_k * 2u + 1u, chunks);
   ScaleT sc_val = s_row[half_k];
 
   for (uint s = 0; s < steps; ++s) {
-    const float fsc = float(sc_val);
+    const float fsc = text_weight_scale<Q6>(sc_val);
     dst[0] = bfloat4(float4(as_type<char4>(lo.x)) * fsc);
     dst[1] = bfloat4(float4(as_type<char4>(lo.y)) * fsc);
     dst[2] = bfloat4(float4(as_type<char4>(lo.z)) * fsc);
@@ -515,42 +521,47 @@ inline void text_project_q8_tile_impl(device bfloat *x, device const uchar *code
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (s + 1u < steps) {
       const uint blk = (s + 1u) * 2u + half_k;
-      lo = w_q[blk * 2u + 0u];
-      hi = w_q[blk * 2u + 1u];
+      lo = text_weight_chunk<Q6>(codes, w + blk * 2u, chunks);
+      hi = text_weight_chunk<Q6>(codes, w + blk * 2u + 1u, chunks);
       sc_val = s_row[blk];
     }
     auto as = a.template slice<64, M>(int(s * 64u), 0);
     op.run(as, b, acc);
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-#pragma unroll
+#pragma clang loop unroll(full)
   for (ushort i = 0; i < acc.get_capacity(); ++i) {
     if (!acc.is_valid_element(i)) continue;
     const auto idx = acc.get_multidimensional_index(i);
     const uint row = r0 + uint(idx[1]);
-    if (row < p.rows) text_store_ep<OutT, Ep>(y + ulong(row) * p.outputs + c0 + uint(idx[0]), acc[i]);
+    if (row < p.rows) store(row, uint(idx[0]), acc[i]);
   }
 }
 
-#define TEXT_PROJECT_Q8_TILE_T(name, M, ScaleT, OutT, Ep) \
+#define TEXT_PROJECT_QUANT_TILE_T(name, M, ScaleT, OutT, Ep, Q6) \
 kernel void name(device bfloat *x [[buffer(0)]], device const uchar *codes [[buffer(1)]], \
                  device const ScaleT *scales [[buffer(2)]], device OutT *y [[buffer(3)]], \
-                 constant TextProjectionParams &p [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]], \
+                 constant TextQuantArgs<Q6> &args [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]], \
                  uint tid [[thread_index_in_threadgroup]]) { \
+  const TextProjectionParams p{args.inputs, args.outputs, args.rows}; \
   alignas(16) threadgroup bfloat stage[64 * 64]; \
-  text_project_q8_tile_impl<M, 64, 4, Ep>(x, codes, scales, y, p, stage, g, tid); \
+  auto store = [&](uint row, uint col, float value) { \
+    text_store_ep<OutT, Ep>(y + ulong(row) * p.outputs + g.x * 64u + col, value); \
+  }; \
+  text_project_quant_tile<M, 64, 4, Q6>(x, codes, scales, p, stage, g, tid, store); \
 }
-#define TEXT_PROJECT_Q8_TILE(name, M, OutT, Ep) \
-  TEXT_PROJECT_Q8_TILE_T(name, M, bfloat, OutT, Ep) \
-  TEXT_PROJECT_Q8_TILE_T(name##_f16, M, half, OutT, Ep)
-TEXT_PROJECT_Q8_TILE(text_project_q8_m16, 16, bfloat, 0)
-TEXT_PROJECT_Q8_TILE(text_project_q8_m64, 64, bfloat, 0)
-TEXT_PROJECT_Q8_TILE(text_project_q8_m16_f32, 16, float, 0)
-TEXT_PROJECT_Q8_TILE(text_project_q8_m64_f32, 64, float, 0)
-TEXT_PROJECT_Q8_TILE(text_project_q8_relu2_r16, 16, bfloat, 1)
-TEXT_PROJECT_Q8_TILE(text_project_q8_add_r16, 16, bfloat, 2)
-TEXT_PROJECT_Q8_TILE(text_project_q8_relu2_r64, 64, bfloat, 1)
-TEXT_PROJECT_Q8_TILE(text_project_q8_add_r64, 64, bfloat, 2)
+#define TEXT_PROJECT_QUANT_TILE(suffix, M, OutT, Ep) \
+  TEXT_PROJECT_QUANT_TILE_T(text_project_q8##suffix, M, bfloat, OutT, Ep, false) \
+  TEXT_PROJECT_QUANT_TILE_T(text_project_q8##suffix##_f16, M, half, OutT, Ep, false) \
+  TEXT_PROJECT_QUANT_TILE_T(text_project_q6##suffix##_f16, M, half, OutT, Ep, true)
+#define TEXT_PROJECT_QUANT_TILES(M) \
+  TEXT_PROJECT_QUANT_TILE(_m##M, M, bfloat, 0) \
+  TEXT_PROJECT_QUANT_TILE(_m##M##_f32, M, float, 0) \
+  TEXT_PROJECT_QUANT_TILE(_relu2_r##M, M, bfloat, 1) \
+  TEXT_PROJECT_QUANT_TILE(_add_r##M, M, bfloat, 2)
+TEXT_PROJECT_QUANT_TILES(16)
+TEXT_PROJECT_QUANT_TILES(32)
+TEXT_PROJECT_QUANT_TILES(64)
 
 template <class T>
 __attribute__((always_inline)) inline void text_int8_put(thread T &ct, int base, uint word) {
@@ -568,32 +579,10 @@ inline uint2 text_int8_walk(uint at, uint2 grid, uint down) {
   return uint2(i / height, block * down + i % height);
 }
 
-// Dynamic per-64 INT8 activation quantizer directly into the tiled NAX layout.
-// Grid: { inputs / 128, storage_rows / 8, 1 }, Threadgroup: { 256, 1, 1 } (8 simdgroups).
-kernel void text_quantize_x_per64(device const bfloat4 *input [[buffer(0)]],
-                                  device uint *codes [[buffer(1)]],
-                                  device float *scales [[buffer(2)]],
-                                  constant TextInt8QuantParams &p [[buffer(3)]],
-                                  uint2 tid [[threadgroup_position_in_grid]],
-                                  ushort lane [[thread_index_in_simdgroup]],
-                                  ushort sg [[simdgroup_index_in_threadgroup]]) {
-  const uint row = tid.y * 8u + sg;
-  if (row >= p.storage_rows) return;
-  const uint word = tid.x * 32u + lane;
-  const uint words = p.inputs / 4u;
-  if (word >= words) return;
-
-  const uint groups32 = p.inputs / 32u;
-  const uint groups64 = p.inputs / 64u;
-  if (row >= p.rows) {
-    codes[text_int8_tiles_codes(groups32, row, 4u * word) / 4u] = 0u;
-    if ((lane & 15u) == 0u) {
-      scales[text_int8_tiles_scale64(groups64, row, (4u * word) / 64u)] = 0.0f;
-    }
-    return;
-  }
-
-  const bfloat4 x = input[ulong(row) * words + word];
+// A half SIMD group codes one aligned 64-value block. Both the standalone
+// quantizer and the fused ReLU2 epilogue pass the same rounded BF16 values.
+inline void text_int8_pack(bfloat4 x, device uint *codes, device float *scales, uint inputs,
+                           uint row, uint k, ushort lane) {
   const float4 v = float4(x);
   const float4 mag = fabs(v);
   float largest = max(max(mag.x, mag.y), max(mag.z, mag.w));
@@ -605,222 +594,204 @@ kernel void text_quantize_x_per64(device const bfloat4 *input [[buffer(0)]],
   }
   const Int8Block block = int8_activation_block(largest);
   const int4 q = int8_activation_code(v, block.inverse);
-
-  codes[text_int8_tiles_codes(groups32, row, 4u * word) / 4u] = as_type<uint>(char4(q));
-  if ((lane & 15u) == 0u) {
-    scales[text_int8_tiles_scale64(groups64, row, (4u * word) / 64u)] =
+  codes[uint(text_int8_tiles_codes(inputs / 32u, row, k)) / 4u] = as_type<uint>(char4(q));
+  if ((lane & 15u) == 0u)
+    scales[uint(text_int8_tiles_scale64(inputs / 64u, row, k / 64u))] =
         as_type<float>(int8_activation_bits(block.scale, !faulty));
+}
+
+// Read each field once here. Hoisting this address math into the g17s
+// constant program costs 32 bytes of invariant spill storage.
+kernel void text_quantize_x_per64(device const bfloat4 *input [[buffer(0)]], device uint *codes [[buffer(1)]],
+                                  device float *scales [[buffer(2)]], constant volatile TextInt8QuantParams &p [[buffer(3)]],
+                                  uint2 tid [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],
+                                  ushort sg [[simdgroup_index_in_threadgroup]]) {
+  const uint row = tid.y * 8u + sg;
+  const uint word = tid.x * 32u + lane;
+  const uint inputs = p.inputs;
+  if (row >= p.storage_rows || word >= inputs / 4) return;
+  const bfloat4 x = row < p.rows ? input[row * (inputs / 4) + word] : bfloat4(0);
+  text_int8_pack(x, codes, scales, inputs, row, 4 * word, lane);
+}
+
+struct TextInt8Stage {
+  // [stage][SG column][K group][K half][lane y][lane x/4][N/8]
+  uint4 w[2][TEXT_INT8_ACROSS][4][2][8][4];
+  alignas(16) float sw[2][TEXT_INT8_ACROSS][4][TEXT_INT8_FRAG_N];
+};
+
+template <class T>
+__attribute__((always_inline)) inline float4 text_int8_quad(thread T &acc, int i) {
+  return float4(acc[i], acc[i + 1], acc[i + 2], acc[i + 3]);
+}
+
+template <uint Ep>
+inline void text_int8_store(device bfloat *out, threadgroup bfloat *staged, uint row, uint col,
+                            uint cols, uint rows, float4 values) {
+  if constexpr (Ep == 3) {
+    bfloat4 v = bfloat4(0);
+    if (row < rows) {
+#pragma unroll
+      for (uint i = 0; i < 4; ++i) v[i] = bfloat(clamped_square(float(bfloat(values[i]))));
+    }
+    *reinterpret_cast<threadgroup bfloat4 *>(staged + (row % TEXT_INT8_TILE_M) * TEXT_INT8_TILE_N +
+                                           col % TEXT_INT8_TILE_N) = v;
+  } else if (row < rows) {
+#pragma unroll
+    for (uint i = 0; i < 4; ++i) text_store_ep<bfloat, Ep>(out + ulong(row) * cols + col + i, values[i]);
   }
 }
 
-// Direct INT8xINT8->INT32 NAX GEMM on split Q8_0 weights (int8 codes[N][K] + BF16
-// or FP16 scales[N][K/32]) with per-64 INT8 activations -> FP32 scale fold (Apple10/Apple11).
+// Direct INT8xINT8->INT32 NAX GEMM with per-64 INT8 activations and FP32 scale fold.
 // Threadgroup: 8 simdgroups (256 threads) = stack=4 (128 rows) x across=2 (64 cols).
-template<class ScaleT, class ScalePairT, uint Ep>
-kernel void text_project_q8_int8_impl(device const char *row_codes [[buffer(0)]],
+template<class ScaleT, class ScalePairT, uint Ep, bool Q6>
+kernel void text_project_quant_int8(device const char *row_codes [[buffer(0)]],
                                       device const float *row_scales [[buffer(1)]],
                                       device const char *w_codes [[buffer(2)]],
                                       device const ScaleT *w_scales [[buffer(3)]],
                                       device bfloat *y [[buffer(4)]],
-                                      constant TextInt8GemmParams &p [[buffer(5)]],
+                                      device const TextInt8GemmParams &p [[buffer(5)]],
                                       uint tg_id [[threadgroup_position_in_grid]],
                                       ushort lane [[thread_index_in_simdgroup]],
                                       ushort sg [[simdgroup_index_in_threadgroup]]) {
   constexpr int kFragRows = int(TEXT_INT8_FRAG_ROWS);
   constexpr int kFragN = int(TEXT_INT8_FRAG_N);
-  constexpr int kElements = 16;
-  constexpr ushort kRuns = 2;
-  constexpr int kStageGroups = 8; // 256 K per stage
-
   const uint col_tiles = p.outputs / TEXT_INT8_TILE_N;
   const uint row_tiles = (p.rows + TEXT_INT8_TILE_M - 1u) / TEXT_INT8_TILE_M;
   if (tg_id >= col_tiles * row_tiles) return;
-
   const uint2 group = text_int8_walk(tg_id, uint2(col_tiles, row_tiles), p.walk_tgs);
-  const uint sg_col = sg & 1u;
-  const uint sg_row = sg >> 1;
+  const uint sg_col = sg & 1u, sg_row = sg >> 1;
   const uint col0 = (group.x * TEXT_INT8_ACROSS + sg_col) * TEXT_INT8_FRAG_N;
   const uint row0 = (group.y * TEXT_INT8_STACK + sg_row) * TEXT_INT8_ROWS;
-  const bool live = row0 < p.rows;
-
-  const int groups = int(p.inputs / 32u);
-  const uint groups32 = p.inputs / 32u;
-  const uint groups64 = p.inputs / 64u;
   const ushort2 coord = MatmulLaneQuads::at(lane);
+  const uint groups32 = p.inputs / 32u;
 
-  constexpr auto desc_set = matmul2d_descriptor(
+  constexpr auto desc = matmul2d_descriptor(
       kFragRows, kFragN, 32, false, true, false, matmul2d_descriptor::mode::multiply);
-  matmul2d<desc_set, execution_simdgroup> op_set;
-  auto ct_a = op_set.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
-  auto ct_b = op_set.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
-  auto acc0 = op_set.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
-  auto acc1 = op_set.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
+  matmul2d<desc, execution_simdgroup> op;
+  auto a = op.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+  auto b = op.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+  auto acc = op.template get_destination_cooperative_tensor<decltype(a), decltype(b), int32_t>();
+  float4 lo0 = 0, lo1 = 0, lo2 = 0, lo3 = 0;
+  float4 hi0 = 0, hi1 = 0, hi2 = 0, hi3 = 0;
+  const uint safe_row = row0 < p.rows ? row0 : 0u;
+  device const uint4 *ac = reinterpret_cast<device const uint4 *>(row_codes) +
+                           text_int8_tiles_codes(groups32, safe_row + coord.y, coord.x) / 16u;
+  device const float4 *as = reinterpret_cast<device const float4 *>(row_scales) +
+                            text_int8_tiles_scale64(groups32 / 2, safe_row + coord.y, 0) / 4u;
 
-  float sums0[kElements];
-  float sums1[kElements];
+  threadgroup TextInt8Stage stage;
+  // Four SG rows share one weight panel. Eight lanes fetch 128 bytes
+  // (Q6: 64 AB + 32 C), transposing quads once for all consumers.
+  const auto stage_weights = [&](uint step) __attribute__((always_inline)) {
+    const uint buf = step & 1, chunk = lane % 8;
+    const uint n = sg_row * 8 + lane / 8;
 #pragma unroll
-  for (int e = 0; e < kElements; ++e) {
-    sums0[e] = 0.0f;
-    sums1[e] = 0.0f;
-  }
-
-  const uint safe_row = live ? row0 : 0u;
-  device const uint4 *a_codes =
-      reinterpret_cast<device const uint4 *>(row_codes) +
-      text_int8_tiles_codes(groups32, safe_row + coord.y, coord.x) / 16u;
-  device const float4 *a_scales =
-      reinterpret_cast<device const float4 *>(row_scales) +
-      text_int8_tiles_scale64(groups64, safe_row + coord.y, 0u) / 4u;
-
-  const ulong stride_k = ulong(p.inputs);
-  device const char *wc0 = w_codes + ulong(col0 + coord.y + 0u) * stride_k + coord.x;
-  device const char *wc1 = w_codes + ulong(col0 + coord.y + 8u) * stride_k + coord.x;
-  device const char *wc2 = w_codes + ulong(col0 + coord.y + 16u) * stride_k + coord.x;
-  device const char *wc3 = w_codes + ulong(col0 + coord.y + 24u) * stride_k + coord.x;
-
-  alignas(16) threadgroup float sw_stage[2][TEXT_INT8_ACROSS][8][kFragN];
-  device const uint4 *ws_lane = reinterpret_cast<device const uint4 *>(w_scales + ulong(col0 + lane) * groups32);
-
-  const auto stage_scales = [&](int stage_idx, int buf) __attribute__((always_inline)) {
-    if (sg_row == 0u) {
-      const uint4 raw = ws_lane[stage_idx];
-      const ScalePairT p0 = as_type<ScalePairT>(raw.x);
-      const ScalePairT p1 = as_type<ScalePairT>(raw.y);
-      const ScalePairT p2 = as_type<ScalePairT>(raw.z);
-      const ScalePairT p3 = as_type<ScalePairT>(raw.w);
-      sw_stage[buf][sg_col][0][lane] = float(p0.x);
-      sw_stage[buf][sg_col][1][lane] = float(p0.y);
-      sw_stage[buf][sg_col][2][lane] = float(p1.x);
-      sw_stage[buf][sg_col][3][lane] = float(p1.y);
-      sw_stage[buf][sg_col][4][lane] = float(p2.x);
-      sw_stage[buf][sg_col][5][lane] = float(p2.y);
-      sw_stage[buf][sg_col][6][lane] = float(p3.x);
-      sw_stage[buf][sg_col][7][lane] = float(p3.y);
+    for (uint i = 0; i < 8; i += 4) {
+      const ulong at = ulong(col0 + n + i) * (p.inputs / 16) + step * 8 + chunk;
+      const uint4 q = text_weight_chunk<Q6>(w_codes, at, ulong(p.outputs) * groups32 * 2u);
+      threadgroup uint *dst = reinterpret_cast<threadgroup uint *>(
+          stage.w[buf][sg_col][chunk / 2][chunk % 2][(n + i) % 8]) + sg_row;
+      dst[0] = q.x;
+      dst[4] = q.y;
+      dst[8] = q.z;
+      dst[12] = q.w;
+    }
+    if (!sg_row) {
+      const uint2 raw = *reinterpret_cast<device const uint2 *>(w_scales + ulong(col0 + lane) * groups32 + step * 4);
+      const ScalePairT s0 = as_type<ScalePairT>(raw.x), s1 = as_type<ScalePairT>(raw.y);
+      stage.sw[buf][sg_col][0][lane] = text_weight_scale<Q6>(s0.x);
+      stage.sw[buf][sg_col][1][lane] = text_weight_scale<Q6>(s0.y);
+      stage.sw[buf][sg_col][2][lane] = text_weight_scale<Q6>(s1.x);
+      stage.sw[buf][sg_col][3][lane] = text_weight_scale<Q6>(s1.y);
     }
   };
-
-  struct WeightTile {
-    uint2 q0, q1, q2, q3;
-  };
-  struct ActTile {
-    uint4 t0, t1;
-  };
-
-  const auto load_w = [&](int g) __attribute__((always_inline)) {
-    const ulong off = ulong(g) * 32u;
-    const auto pair_at = [&](device const char *base) __attribute__((always_inline)) {
-      return uint2(*reinterpret_cast<device const uint *>(base + off),
-                   *reinterpret_cast<device const uint *>(base + off + 16u));
-    };
-    return WeightTile{pair_at(wc0), pair_at(wc1), pair_at(wc2), pair_at(wc3)};
-  };
-
-  const auto load_a = [&](int g) __attribute__((always_inline)) {
-    return ActTile{a_codes[g * 64], a_codes[g * 64 + 1]};
-  };
-
-  const int num_stages = groups / kStageGroups;
-  stage_scales(0, 0);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  WeightTile w_ahead = {};
-  ActTile a_ahead = {};
-  if (live) {
-    w_ahead = load_w(0);
-    a_ahead = load_a(0);
-  }
-
+  stage_weights(0);
 #pragma clang loop unroll(disable)
-  for (int st = 0; st < num_stages; ++st) {
-    const int cur_buf = st & 1;
-    const int next_buf = cur_buf ^ 1;
-    if (st + 1 < num_stages) {
-      stage_scales(st + 1, next_buf);
-    }
-    if (live) {
-      const int g_base = st * kStageGroups;
+  for (uint st = 0; st < p.inputs / 128; ++st) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (st + 1 < p.inputs / 128) stage_weights(st + 1);
+    if (row0 >= p.rows) continue;
 #pragma clang loop unroll(disable)
-      for (int gl = 0; gl < kStageGroups; gl += 2) {
-        const int g0 = g_base + gl;
-        const float4 own = a_scales[(g0 >> 1) * 8];
-
+    for (uint gl = 0; gl < 4; ++gl) {
+      const uint g = st * 4 + gl;
+      const float4 own = as[g / 2 * 8];
+      const uint4 a0 = ac[g * 64], a1 = ac[g * 64 + 1];
+      const threadgroup auto &panel = stage.w[st & 1][sg_col][gl];
+      const uint4 b0 = panel[0][coord.y][coord.x / 4], b1 = panel[1][coord.y][coord.x / 4];
+      const threadgroup float4 *sw =
+          reinterpret_cast<const threadgroup float4 *>(&stage.sw[st & 1][sg_col][gl][coord.x]);
+      const float4 left = sw[0], right = sw[4];
 #pragma unroll
-        for (int sub = 0; sub < 2; ++sub) {
-          const int g = g0 + sub;
-          const int next_g = min(g + 1, groups - 1);
-          const ActTile a_cur = a_ahead;
-          const WeightTile w_cur = w_ahead;
-          a_ahead = load_a(next_g);
-          w_ahead = load_w(next_g);
-
-          const float4 s0 = *reinterpret_cast<const threadgroup float4 *>(&sw_stage[cur_buf][sg_col][gl + sub][coord.x]);
-          const float4 s1 =
-              *reinterpret_cast<const threadgroup float4 *>(&sw_stage[cur_buf][sg_col][gl + sub][coord.x + 16]);
-
-          text_int8_put(ct_b, 0, w_cur.q0.x);
-          text_int8_put(ct_b, 16, w_cur.q0.y);
-          text_int8_put(ct_b, 4, w_cur.q1.x);
-          text_int8_put(ct_b, 20, w_cur.q1.y);
-          text_int8_put(ct_b, 8, w_cur.q2.x);
-          text_int8_put(ct_b, 24, w_cur.q2.y);
-          text_int8_put(ct_b, 12, w_cur.q3.x);
-          text_int8_put(ct_b, 28, w_cur.q3.y);
-
-          text_int8_put(ct_a, 0, a_cur.t0.x);
-          text_int8_put(ct_a, 4, a_cur.t0.y);
-          text_int8_put(ct_a, 8, a_cur.t1.x);
-          text_int8_put(ct_a, 12, a_cur.t1.y);
-          op_set.run(ct_a, ct_b, acc0);
-
-          text_int8_put(ct_a, 0, a_cur.t0.z);
-          text_int8_put(ct_a, 4, a_cur.t0.w);
-          text_int8_put(ct_a, 8, a_cur.t1.z);
-          text_int8_put(ct_a, 12, a_cur.t1.w);
-          op_set.run(ct_a, ct_b, acc1);
-
-#pragma unroll
-          for (int e = 0; e < kElements; ++e) {
-            const float col_s = (e < 8) ? s0[e & 3] : s1[e & 3];
-            const int row_sub = (e >> 2) & 1;
-            sums0[e] = fma(own[row_sub] * col_s, float(acc0[e]), sums0[e]);
-            sums1[e] = fma(own[2 + row_sub] * col_s, float(acc1[e]), sums1[e]);
-          }
-        }
+      for (ushort i = 0; i < 4; ++i) {
+        text_int8_put(b, i * 4, b0[i]);
+        text_int8_put(b, 16 + i * 4, b1[i]);
       }
-    }
-    if (st + 1 < num_stages) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
+      text_int8_put(a, 0, a0.x);
+      text_int8_put(a, 4, a0.y);
+      text_int8_put(a, 8, a1.x);
+      text_int8_put(a, 12, a1.y);
+      op.run(a, b, acc);
+      lo0 = fma(own.x * left, text_int8_quad(acc, 0), lo0);
+      lo1 = fma(own.y * left, text_int8_quad(acc, 4), lo1);
+      hi0 = fma(own.x * right, text_int8_quad(acc, 8), hi0);
+      hi1 = fma(own.y * right, text_int8_quad(acc, 12), hi1);
+      text_int8_put(a, 0, a0.z);
+      text_int8_put(a, 4, a0.w);
+      text_int8_put(a, 8, a1.z);
+      text_int8_put(a, 12, a1.w);
+      op.run(a, b, acc);
+      lo2 = fma(own.z * left, text_int8_quad(acc, 0), lo2);
+      lo3 = fma(own.w * left, text_int8_quad(acc, 4), lo3);
+      hi2 = fma(own.z * right, text_int8_quad(acc, 8), hi2);
+      hi3 = fma(own.w * right, text_int8_quad(acc, 12), hi3);
     }
   }
 
-  if (!live) return;
-#pragma unroll
-  for (ushort e = 0; e < kElements; ++e) {
-    const uint2 off = MatmulLaneQuads::offset(e, kRuns);
-    const uint r0 = row0 + coord.y + off.y;
-    const uint r1 = r0 + uint(kFragRows);
-    const uint col = col0 + coord.x + off.x;
-    if (r0 < p.rows) text_store_ep<bfloat, Ep>(y + ulong(r0) * p.outputs + col, sums0[e]);
-    if (r1 < p.rows) text_store_ep<bfloat, Ep>(y + ulong(r1) * p.outputs + col, sums1[e]);
+  if constexpr (Ep == 3) threadgroup_barrier(mem_flags::mem_threadgroup);
+  auto staged = reinterpret_cast<threadgroup bfloat *>(&stage.w);
+  const auto store = [&](uint r, float4 lo, float4 hi) __attribute__((always_inline)) {
+    const uint row = row0 + coord.y + r * 8, col = col0 + coord.x;
+    text_int8_store<Ep>(y, staged, row, col, p.outputs, p.rows, lo);
+    text_int8_store<Ep>(y, staged, row, col + 16, p.outputs, p.rows, hi);
+  };
+  store(0, lo0, hi0);
+  store(1, lo1, hi1);
+  store(2, lo2, hi2);
+  store(3, lo3, hi3);
+  if constexpr (Ep == 3) {
+    static_assert(TEXT_INT8_TILE_N == 64 && sizeof(stage.w) == TEXT_INT8_TILE_M * 64 * sizeof(bfloat));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint storage = text_int8_storage_rows(p.rows);
+    device uint *codes = reinterpret_cast<device uint *>(y);
+    device float *scales = reinterpret_cast<device float *>(codes + ulong(storage) * (p.outputs / 4));
+    for (uint i = sg * 2 + lane / 16; i < TEXT_INT8_TILE_M; i += 16) {
+      const uint row = group.y * TEXT_INT8_TILE_M + i;
+      if (row >= storage) break;
+      const uint k = (lane % 16) * 4;
+      const bfloat4 v = *reinterpret_cast<threadgroup bfloat4 *>(staged + i * 64 + k);
+      text_int8_pack(v, codes, scales, p.outputs, row, group.x * 64 + k, lane);
+    }
   }
 }
 
-#define TEXT_PROJECT_Q8_INT8_T(name, ScaleT, ScalePairT, Ep) \
-  template [[host_name(#name)]] kernel void text_project_q8_int8_impl<ScaleT, ScalePairT, Ep>( \
+#define TEXT_PROJECT_QUANT_INT8_T(name, ScaleT, ScalePairT, Ep, Q6) \
+  template [[host_name(#name)]] kernel void text_project_quant_int8<ScaleT, ScalePairT, Ep, Q6>( \
       device const char *, device const float *, device const char *, device const ScaleT *, \
-      device bfloat *, constant TextInt8GemmParams &, uint, ushort, ushort);
-#define TEXT_PROJECT_Q8_INT8(name, Ep) \
-  TEXT_PROJECT_Q8_INT8_T(name, bfloat, bfloat2, Ep) \
-  TEXT_PROJECT_Q8_INT8_T(name##_f16, half, half2, Ep)
-TEXT_PROJECT_Q8_INT8(text_project_q8_int8, 0)
-TEXT_PROJECT_Q8_INT8(text_project_q8_relu2_r128_int8, 1)
-TEXT_PROJECT_Q8_INT8(text_project_q8_add_r128_int8, 2)
+      device bfloat *, device const TextInt8GemmParams &, uint, ushort, ushort);
+#define TEXT_PROJECT_QUANT_INT8(suffix, Ep) \
+  TEXT_PROJECT_QUANT_INT8_T(text_project_q8##suffix, bfloat, bfloat2, Ep, false) \
+  TEXT_PROJECT_QUANT_INT8_T(text_project_q8##suffix##_f16, half, half2, Ep, false) \
+  TEXT_PROJECT_QUANT_INT8_T(text_project_q6##suffix##_f16, half, half2, Ep, true)
+TEXT_PROJECT_QUANT_INT8(_int8, 0)
+TEXT_PROJECT_QUANT_INT8(_relu2_r128_int8, 1)
+TEXT_PROJECT_QUANT_INT8(_add_r128_int8, 2)
+TEXT_PROJECT_QUANT_INT8(_relu2_pack_int8, 3)
 
-// Generic Q8_0 projection fallback for unaligned outputs or unpadded inputs.
-template<class ScaleT, class OutT>
-inline void text_project_q8_generic_impl(device const bfloat *x, device const uchar *codes, device const ScaleT *scales,
-                                         device OutT *y, constant TextProjectionParams &p, uint2 group, uint lane,
-                                         uint sg) {
+// Quantized projection fallback for unaligned outputs or unpadded inputs.
+template<bool Q6, class ScaleT, class OutT>
+inline void text_project_quant_generic(device const bfloat *x, device const uchar *codes, device const ScaleT *scales,
+                                       device OutT *y, TextProjectionParams p, uint2 group, uint lane, uint sg) {
   const uint col = group.x * 8u + sg;
   if (col >= p.outputs) return;
   const uint row0 = group.y * 8u;
@@ -829,12 +800,13 @@ inline void text_project_q8_generic_impl(device const bfloat *x, device const uc
   const uint blocks = p.inputs / 32u;
   const uint row_quads = blocks * 4u;
   device const uint4 *xb = reinterpret_cast<device const uint4 *>(x + ulong(row0) * p.inputs);
-  device const uint4 *w = reinterpret_cast<device const uint4 *>(codes + ulong(col) * p.inputs);
+  const ulong chunks = ulong(p.outputs) * blocks * 2u, w = ulong(col) * blocks * 2u;
   device const ScaleT *s = scales + ulong(col) * blocks;
   float a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0;
   for (uint j = lane; j < blocks; j += 32u) {
-    const uint4 w_lo = w[j * 2u + 0u], w_hi = w[j * 2u + 1u];
-    const float sc = float(s[j]);
+    const uint4 w_lo = text_weight_chunk<Q6>(codes, w + j * 2u, chunks);
+    const uint4 w_hi = text_weight_chunk<Q6>(codes, w + j * 2u + 1u, chunks);
+    const float sc = text_weight_scale<Q6>(s[j]);
     const uint q0 = j * 4u;
     a0 += q8_dot_block(xb + q0, w_lo, w_hi) * sc;
     if (live > 1u) a1 += q8_dot_block(xb + row_quads + q0, w_lo, w_hi) * sc;
@@ -855,37 +827,19 @@ inline void text_project_q8_generic_impl(device const bfloat *x, device const uc
   if (live > 7u) { const float v = simd_sum(a7); if (!lane) y[ulong(row0 + 7u) * p.outputs + col] = OutT(v); }
 }
 
-kernel void text_project_q8_bf16(device const bfloat *x [[buffer(0)]], device const uchar *codes [[buffer(1)]],
-                                 device const bfloat *scales [[buffer(2)]], device bfloat *y [[buffer(3)]],
-                                 constant TextProjectionParams &p [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]],
-                                 uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-  text_project_q8_generic_impl(x, codes, scales, y, p, g, lane, sg);
-}
-
-kernel void text_project_q8_bf16_f16(device const bfloat *x [[buffer(0)]], device const uchar *codes [[buffer(1)]],
-                                     device const half *scales [[buffer(2)]], device bfloat *y [[buffer(3)]],
-                                     constant TextProjectionParams &p [[buffer(4)]],
-                                     uint2 g [[threadgroup_position_in_grid]],
-                                     uint lane [[thread_index_in_simdgroup]],
-                                     uint sg [[simdgroup_index_in_threadgroup]]) {
-  text_project_q8_generic_impl(x, codes, scales, y, p, g, lane, sg);
-}
-
-kernel void text_project_q8_f32(device const bfloat *x [[buffer(0)]], device const uchar *codes [[buffer(1)]],
-                                device const bfloat *scales [[buffer(2)]], device float *y [[buffer(3)]],
-                                constant TextProjectionParams &p [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]],
-                                uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-  text_project_q8_generic_impl(x, codes, scales, y, p, g, lane, sg);
-}
-
-kernel void text_project_q8_f32_f16(device const bfloat *x [[buffer(0)]], device const uchar *codes [[buffer(1)]],
-                                    device const half *scales [[buffer(2)]], device float *y [[buffer(3)]],
-                                    constant TextProjectionParams &p [[buffer(4)]],
-                                    uint2 g [[threadgroup_position_in_grid]],
-                                    uint lane [[thread_index_in_simdgroup]],
-                                    uint sg [[simdgroup_index_in_threadgroup]]) {
-  text_project_q8_generic_impl(x, codes, scales, y, p, g, lane, sg);
-}
+#define TEXT_PROJECT_QUANT_GENERIC(name, ScaleT, OutT, Q6) \
+kernel void name(device const bfloat *x [[buffer(0)]], device const uchar *codes [[buffer(1)]], \
+                 device const ScaleT *scales [[buffer(2)]], device OutT *y [[buffer(3)]], \
+                 constant TextQuantArgs<Q6> &args [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]], \
+                 uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { \
+  const TextProjectionParams p{args.inputs, args.outputs, args.rows}; \
+  text_project_quant_generic<Q6>(x, codes, scales, y, p, g, lane, sg); }
+TEXT_PROJECT_QUANT_GENERIC(text_project_q8_bf16, bfloat, bfloat, false)
+TEXT_PROJECT_QUANT_GENERIC(text_project_q8_bf16_f16, half, bfloat, false)
+TEXT_PROJECT_QUANT_GENERIC(text_project_q8_f32, bfloat, float, false)
+TEXT_PROJECT_QUANT_GENERIC(text_project_q8_f32_f16, half, float, false)
+TEXT_PROJECT_QUANT_GENERIC(text_project_q6_bf16_f16, half, bfloat, true)
+TEXT_PROJECT_QUANT_GENERIC(text_project_q6_f32_f16, half, float, true)
 
 // MPP 8x64x128 tile for rows 5..15 (438 GB/s, single weight pass per 8 rows).
 kernel void text_project_bf16_mpp8(device bfloat *x [[buffer(0)]], device bfloat *weight [[buffer(1)]],
@@ -987,6 +941,54 @@ inline bool text_token_allowed(uint col, uint allow_mask) {
   if (col == 32u) return (allow_mask & TEXT_ALLOW_ARGS) != 0u;
   return false;
 }
+
+// The final K barrier releases the weight stage. Reuse those same 8 KiB for
+// up to 32 x 64 FP32 logits, emitting just one masked winner per row and tile.
+template<ushort M, class ScaleT>
+inline void text_q8_tile_argmax(device bfloat *x, device const uchar *codes, device const ScaleT *scales,
+                                device float *values, device uint *indices, constant TextArgmaxParams &p,
+                                threadgroup float *tile, uint group, uint tid, uint lane, uint sg) {
+  auto store = [&](uint row, uint col, float value) { tile[row * 64u + col] = value; };
+  text_project_quant_tile<M, 64, 4>(x, codes, scales, p, reinterpret_cast<threadgroup bfloat *>(tile),
+                                      uint2(group, 0), tid, store);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint row = sg; row < p.rows; row += 4u) {
+    const uint mask = p.allow_mask ? p.allow_mask : p.row_masks[row];
+    float best = -INFINITY;
+    uint idx = UINT_MAX;
+    for (uint i = lane; i < 64u; i += 32u) {
+      const uint col = group * 64u + i;
+      if (!text_token_allowed(col, mask)) continue;
+      const float v = tile[row * 64u + i];
+      if (!isfinite(v)) best = INFINITY;
+      else if (v > best) {
+        best = v;
+        idx = col;
+      }
+    }
+    const float score = simd_max(best);
+    const uint winner = simd_min(best == score ? idx : UINT_MAX);
+    if (!lane) {
+      const uint offset = row * (p.outputs / 64u) + group;
+      values[offset] = score;
+      indices[offset] = score == INFINITY ? UINT_MAX : winner;
+    }
+  }
+}
+
+#define TEXT_Q8_TILE_ARGMAX(name, M, ScaleT) \
+kernel void name(device bfloat *x [[buffer(0)]], device const uchar *codes [[buffer(1)]], \
+                 device const ScaleT *scales [[buffer(2)]], device float *values [[buffer(3)]], \
+                 device uint *indices [[buffer(4)]], constant TextArgmaxParams &p [[buffer(5)]], \
+                 uint g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
+                 uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { \
+  alignas(16) threadgroup float tile[TEXT_Q8_ARGMAX_ROWS * 64]; \
+  text_q8_tile_argmax<M>(x, codes, scales, values, indices, p, tile, g, tid, lane, sg); \
+}
+TEXT_Q8_TILE_ARGMAX(text_project_q8_argmax_m16, 16, bfloat)
+TEXT_Q8_TILE_ARGMAX(text_project_q8_argmax_m16_f16, 16, half)
+TEXT_Q8_TILE_ARGMAX(text_project_q8_argmax_m32, 32, bfloat)
+TEXT_Q8_TILE_ARGMAX(text_project_q8_argmax_m32_f16, 32, half)
 
 inline float text_gumbel(ulong seed, uint col) {
   ulong z = seed ^ (ulong(col) * 0x9e3779b97f4a7c15ULL);
@@ -1220,28 +1222,19 @@ inline void text_project_q8_argmax_impl(device const bfloat *x, device const uch
       if (!text_token_allowed(column, any_allow)) continue;
       device const uint4 *w = reinterpret_cast<device const uint4 *>(codes + ulong(column) * p.inputs);
       device const ScaleT *s = scales + ulong(column) * blocks;
-      float a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0;
+      float acc[8] = {};
       for (uint j = lane; j < blocks; j += 32u) {
-        const uint4 w_lo = w[j * 2u + 0u], w_hi = w[j * 2u + 1u];
+        const uint4 w_lo = w[j * 2u], w_hi = w[j * 2u + 1u];
         const float sc = float(s[j]);
-        const uint q0 = j * 4u;
-        a0 += q8_dot_block(x_base + q0, w_lo, w_hi) * sc;
-        a1 += q8_dot_block(x_base + row_quads + q0, w_lo, w_hi) * sc;
-        a2 += q8_dot_block(x_base + 2u * row_quads + q0, w_lo, w_hi) * sc;
-        a3 += q8_dot_block(x_base + 3u * row_quads + q0, w_lo, w_hi) * sc;
-        a4 += q8_dot_block(x_base + 4u * row_quads + q0, w_lo, w_hi) * sc;
-        if (live > 5u) a5 += q8_dot_block(x_base + 5u * row_quads + q0, w_lo, w_hi) * sc;
-        if (live > 6u) a6 += q8_dot_block(x_base + 6u * row_quads + q0, w_lo, w_hi) * sc;
-        if (live > 7u) a7 += q8_dot_block(x_base + 7u * row_quads + q0, w_lo, w_hi) * sc;
+#pragma clang loop unroll(full)
+        for (uint r = 0; r < 8; ++r) {
+          if (r < live) acc[r] += q8_dot_block(x_base + r * row_quads + j * 4u, w_lo, w_hi) * sc;
+        }
       }
-      update_row(0, simd_sum(a0), column);
-      update_row(1, simd_sum(a1), column);
-      update_row(2, simd_sum(a2), column);
-      update_row(3, simd_sum(a3), column);
-      update_row(4, simd_sum(a4), column);
-      if (live > 5u) update_row(5, simd_sum(a5), column);
-      if (live > 6u) update_row(6, simd_sum(a6), column);
-      if (live > 7u) update_row(7, simd_sum(a7), column);
+#pragma clang loop unroll(full)
+      for (uint r = 0; r < 8; ++r) {
+        if (r < live) update_row(r, simd_sum(acc[r]), column);
+      }
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1676,7 +1669,7 @@ kernel void text_logits_row_filter(device const float *logits [[buffer(0)]],
   }
 }
 
-// Per-row masked argmax over materialized FP32 logits (for >8 verify rows or mixed masks).
+// Per-row masked argmax over materialized FP32 logits (mixed sampling or non-tiled heads).
 kernel void text_logits_row_argmax(device const float *logits [[buffer(0)]], device const uint *row_masks [[buffer(1)]],
                                    device float *best_values [[buffer(2)]], device uint *best_indices [[buffer(3)]],
                                    constant TextLogitsArgmaxParams &p [[buffer(4)]],
@@ -2805,7 +2798,9 @@ inline void latent_unpack_int8(device const uchar *codes, device const uchar *ex
   }
 }
 
-template<bool Up, ushort M, class T>
+// One 64-column panel per K step, shared by the head and the optional
+// tail. Scale both INT32 accumulators just once after the full reduction.
+template<bool Up, ushort M, ushort Tail, class T>
 __attribute__((noinline)) void latent_int8_m(device int8_t *x, device const uchar *codes, device const uchar *exps,
                                              device const uint *routes, uint4 tile, device T *out,
                                              device const uchar *bases, device const float *xs, constant uchar2 *pairs,
@@ -2813,44 +2808,69 @@ __attribute__((noinline)) void latent_int8_m(device int8_t *x, device const ucha
   constexpr uint inputs = Up ? LATENT_WIDTH : LATENT_HIDDEN;
   constexpr uint outputs = Up ? LATENT_HIDDEN : LATENT_WIDTH;
   constexpr uint stride = Up ? inputs : inputs * 2;
-  constexpr ushort N = LATENT_INT8_TILE, K = 64;
+  constexpr ushort N = LATENT_INT8_TILE, K = 64, SGs = LATENT_INT8_THREADS / 32;
+  constexpr ushort R = Tail ? Tail : M;
+  static_assert(M + Tail <= LATENT_INT8_ROWS && LATENT_INT8_THREADS * 32 == K * N);
   constexpr auto descriptor = matmul2d_descriptor(M, N, K, false, true, false,
                                                    matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<descriptor, execution_simdgroups<2>> op;
-  auto a = tensor(x + tile.y * stride, extents<int, stride, M>{});
+  constexpr auto remainder = matmul2d_descriptor(R, N, K, false, true, false,
+                                                 matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<descriptor, execution_simdgroups<SGs>> op;
+  matmul2d<remainder, execution_simdgroups<SGs>> tail;
+  auto a = tensor(x + tile.y * stride, extents<int, stride, M + Tail>{});
   auto b = tensor(stage, extents<int, K, N>{});
   auto acc = op.template get_destination_cooperative_tensor<decltype(a.template slice<K, M>(0, 0)), decltype(b), int>();
+  auto extra = tail.template get_destination_cooperative_tensor<decltype(a.template slice<K, R>(0, 0)),
+                                                               decltype(b), int>();
 #pragma unroll
   for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0;
-  const uint first = tile.x * outputs + col;
-  const uint channel = first + tid;
-  const uint base = bases[channel];
-  for (uint k = 0; k < inputs; k += K) {
-    const uint block = channel * (inputs / 32) + k / 32;
-    latent_unpack_int8<Up>(codes, exps, pairs, block, base, stage + tid * K);
-    latent_unpack_int8<Up>(codes, exps, pairs, block + 1, base, stage + tid * K + 32);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    auto ax = a.template slice<K, M>(int(k), 0);
-    op.run(ax, b, acc);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
+  if constexpr (Tail) {
 #pragma unroll
-  for (ushort i = 0; i < acc.get_capacity(); ++i) {
-    if (!acc.is_valid_element(i)) continue;
-    const auto index = acc.get_multidimensional_index(i);
-    if (uint(index[1]) >= tile.z) continue;
-    const uint row = tile.y + index[1], c = index[0];
-    const uint route = routes[row];
-    const float sw = as_type<float>((uint(bases[first + c]) - 1) << 23);
-    const float value = float(acc[i]) * xs[Up ? route / LATENT_ROUTES : row] * sw;
-    if constexpr (Up)
-      out[row * outputs + col + c] = bfloat(clamped_square(float(bfloat(value))));
-    else
-      out[route * outputs + col + c] = value;
+    for (ushort i = 0; i < extra.get_capacity(); ++i) extra[i] = 0;
   }
+  const uint first = tile.x * outputs + col;
+  // Each adjacent pair of threads expands the two blocks of a column.
+  const uint channel = first + tid / 2;
+  const uint base = bases[channel];
+  const uint block = channel * (inputs / 32) + tid % 2;
+#pragma clang loop unroll(disable)
+  for (uint k = 0; k < inputs; k += K) {
+    // The previous barrier already retired all readers of this bank.
+    auto panel = stage + ((k / K) % 2) * K * N;
+    latent_unpack_int8<Up>(codes, exps, pairs, block + k / 32, base, panel + tid * 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto bx = tensor(panel, extents<int, K, N>{});
+    auto ax = a.template slice<K, M>(int(k), 0);
+    op.run(ax, bx, acc);
+    if constexpr (Tail) {
+      auto ax1 = a.template slice<K, R>(int(k), M);
+      tail.run(ax1, bx, extra);
+    }
+  }
+  // At most 64x64 outputs per accumulator across four SIMD groups.
+  const auto store = [&](thread auto &values, uint start) __attribute__((always_inline)) {
+#pragma unroll
+    for (ushort i = 0; i < 32 && i < values.get_capacity(); ++i) {
+      if (!values.is_valid_element(i)) continue;
+      const auto index = values.get_multidimensional_index(i);
+      const uint r = start + index[1], c = index[0];
+      if (r >= tile.z) continue;
+      const uint row = tile.y + r;
+      const uint route = routes[row];
+      const float sw = as_type<float>((uint(bases[first + c]) - 1) << 23);
+      const float value = float(values[i]) * xs[Up ? route / LATENT_ROUTES : row] * sw;
+      if constexpr (Up)
+        out[row * outputs + col + c] = bfloat(clamped_square(float(bfloat(value))));
+      else
+        out[route * outputs + col + c] = value;
+    }
+  };
+  store(acc, 0);
+  if constexpr (Tail) store(extra, M);
 }
 
-#define LATENT_INT8_M(M) latent_int8_m<up, M>(x, codes, exps, routes, tile, out, bases, xs, pairs, col, tid, stage)
+#define LATENT_INT8_M(M, Tail) \
+  latent_int8_m<up, M, Tail>(x, codes, exps, routes, tile, out, bases, xs, pairs, col, tid, stage)
 #define LATENT_INT8_BATCH(name, expand, T) \
 kernel void name(device int8_t *x [[buffer(0)]], device const uchar *codes [[buffer(1)]], \
                  device const uchar *exps [[buffer(2)]], device const uint *routes [[buffer(3)]], \
@@ -2859,15 +2879,18 @@ kernel void name(device int8_t *x [[buffer(0)]], device const uchar *codes [[buf
                  constant uchar2 *pairs [[buffer(8)]], uint2 g [[threadgroup_position_in_grid]], \
                  uint tid [[thread_index_in_threadgroup]]) { \
   constexpr bool up = expand; \
-  alignas(16) threadgroup int8_t stage[LATENT_INT8_TILE * 64]; \
+  alignas(16) threadgroup int8_t stage[2 * LATENT_INT8_TILE * 64]; \
   if (g.y >= tiles[0].y) return; \
   const uint4 tile = tiles[2 + g.y]; \
   const uint col = g.x * LATENT_INT8_TILE; \
-  if (tile.z <= 8)       LATENT_INT8_M(8); \
-  else if (tile.z <= 16) LATENT_INT8_M(16); \
-  else if (tile.z <= 32) LATENT_INT8_M(32); \
-  else if (tile.z <= 48) LATENT_INT8_M(48); \
-  else                   LATENT_INT8_M(64); \
+  if (tile.z <= 8)       LATENT_INT8_M(8, 0); \
+  else if (tile.z <= 16) LATENT_INT8_M(16, 0); \
+  else if (tile.z <= 32) LATENT_INT8_M(32, 0); \
+  else if (tile.z <= 48) LATENT_INT8_M(48, 0); \
+  else if (tile.z <= 64) LATENT_INT8_M(64, 0); \
+  else if (tile.z <= 80) LATENT_INT8_M(64, 16); \
+  else if (tile.z <= 96) LATENT_INT8_M(64, 32); \
+  else                   LATENT_INT8_M(64, 64); \
 }
 LATENT_INT8_BATCH(latent_expand_int8, true, bfloat)
 LATENT_INT8_BATCH(latent_contract_int8, false, float)
@@ -2985,15 +3008,14 @@ kernel void prediction_norm(device const bfloat *row [[buffer(0)]], device const
     out[r * WIDE_WIDTH + c] = bfloat(float(row[r * WIDE_WIDTH + c]) * scale * float(norm[c]));
 }
 
-// Pack each lane's anchor token and drafted proposals into contiguous target verify IDs.
-// meta[l] = {targetRowOffset, proposals, predSlot, predCount}.
-kernel void pack_verify_ids(device const uint *anchor_ids [[buffer(0)]], device const uint *draft_ids [[buffer(1)]],
-                            device const uint4 *meta [[buffer(2)]], device uint *target_ids [[buffer(3)]],
-                            constant uint &lanes [[buffer(4)]], uint tid [[thread_index_in_threadgroup]]) {
-  if (tid >= lanes) return;
-  const uint4 m = meta[tid];
-  target_ids[m.x] = anchor_ids[tid];
-  for (uint j = 0; j < m.y; ++j) target_ids[m.x + 1u + j] = draft_ids[(j + 1u) * m.w + m.z];
+// Anchors are already in target_ids. Linear sampling uses the chosen token;
+// each tree child names a rank at its parent's rescore.
+kernel void pack_verify_ids(device const TextProxySampleDist *dist [[buffer(0)]], device uint *target_ids [[buffer(1)]],
+                            constant TextVerifyRows &p [[buffer(2)]], uint tid [[thread_index_in_threadgroup]]) {
+  if (tid >= p.count) return;
+  const TextVerifyRow row = p.rows[tid];
+  device const TextProxySampleDist &d = dist[row.source];
+  target_ids[row.dst] = row.rank < d.count ? d.ids[row.rank] : d.token;
 }
 
 // Pack anchor + up to m.y DFlash2 tree tokens (clamped to tree_sizes[tid]) into target_ids.
@@ -3030,8 +3052,9 @@ kernel void pack_mtp_cache_rows(device const uint *target_ids [[buffer(0)]],
   const uint lane_idx = m.w & 0x7fffffffu;
   const uint dst_row = m.x + k;
   if (!tid) mtp_tokens[dst_row] = target_ids[m.y + k + skip];
+  const uint parent = (p.trees & (1u << l)) ? p.parent[l][k] : k + skip - 1u;
   device const bfloat *src = (!skip && k == 0u) ? (prev_readouts + ulong(lane_idx) * p.width)
-                                                : (batch_readout + ulong(m.y + k - (1u - skip)) * p.width);
+                                                : (batch_readout + ulong(m.y + parent) * p.width);
   device const uint4 *src4 = reinterpret_cast<device const uint4 *>(src);
   device uint4 *dst4 = reinterpret_cast<device uint4 *>(mtp_hidden + ulong(dst_row) * p.width);
   const uint quads = p.width / 8u;
@@ -3456,14 +3479,16 @@ inline bool text_proxy_finite(float v) {
   return (as_type<uint>(v) & 0x7f800000u) != 0x7f800000u;
 }
 
-inline void text_proxy_finalize(uint row, uint vocab_size, device const TextDraftRowParams *row_params,
-                                threadgroup const uint (&tg_tok)[TEXT_PROXY_TOP_CANDS],
-                                threadgroup const float (&tg_exact)[TEXT_PROXY_TOP_CANDS],
+inline void text_proxy_finalize(uint row, constant TextProxyRescoreParams &p, device const TextDraftRowParams *row_params,
+                                threadgroup uint (&tg_tok)[TEXT_PROXY_TOP_CANDS],
+                                threadgroup float (&tg_exact)[TEXT_PROXY_TOP_CANDS],
                                 device uint *ids_out, device TextProxySampleDist *sample_dist) {
   const TextDraftRowParams rp = row_params[row];
+  const uint vocab_size = p.vocab_size;
   if (rp.inv_temperature > 0.0f) {
-    uint valid_tok[TEXT_PROXY_TOP_CANDS];
-    float valid_val[TEXT_PROXY_TOP_CANDS];
+    // Thread zero owns the rescored pairs after the barrier. Both compactions only move them left.
+    threadgroup uint *valid_tok = tg_tok;
+    threadgroup float *valid_val = tg_exact;
     uint n_valid = 0u;
     float max_v = -INFINITY;
     for (uint k = 0; k < TEXT_PROXY_TOP_CANDS; ++k) {
@@ -3504,35 +3529,75 @@ inline void text_proxy_finalize(uint row, uint vocab_size, device const TextDraf
     z ^= (z >> 31);
     const float u = (float(uint(z >> 40)) + 0.5f) * (1.0f / 16777216.0f);
     float cdf = 0.0f;
-    uint chosen = valid_tok[kept - 1u];
-    bool picked = false;
+    uint chosen = kept - 1u;
     for (uint i = 0; i < kept; ++i) {
-      const float pr = valid_val[i] * inv_tot;
-      sample_dist[row].ids[i] = valid_tok[i];
-      sample_dist[row].probs[i] = pr;
-      cdf += pr;
-      if (!picked && u <= cdf) {
-        chosen = valid_tok[i];
-        picked = true;
+      cdf += valid_val[i] * inv_tot;
+      if (u <= cdf) {
+        chosen = i;
+        break;
       }
     }
-    ids_out[row] = chosen;
-    sample_dist[row].token = chosen;
+    ids_out[row] = valid_tok[chosen];
+    sample_dist[row].token = valid_tok[chosen];
+    // Draw the same spine as a chain before choosing siblings. Permute
+    // (id, weight) pairs, preserving all of q for residual verification.
+    if (p.tree_mask & (1u << row)) {
+      for (uint r = 0; r < min(kept, TEXT_PROXY_RANKS); ++r) {
+        uint best = r ? r : chosen;
+        if (r) {
+          for (uint i = r + 1; i < kept; ++i)
+            if (valid_val[i] > valid_val[best] || (valid_val[i] == valid_val[best] && valid_tok[i] < valid_tok[best]))
+              best = i;
+        }
+        const uint id = valid_tok[best];
+        const float weight = valid_val[best];
+        valid_tok[best] = valid_tok[r];
+        valid_val[best] = valid_val[r];
+        valid_tok[r] = id;
+        valid_val[r] = weight;
+      }
+    }
+    for (uint i = 0; i < kept; ++i) {
+      sample_dist[row].ids[i] = valid_tok[i];
+      sample_dist[row].probs[i] = valid_val[i] * inv_tot;
+    }
     sample_dist[row].count = kept;
   } else {
-    float best_v = -INFINITY;
-    uint best_tok = UINT_MAX;
+    // Greedy ranks are normalized over the full rescored support.
+    uint ids[TEXT_PROXY_RANKS] = {UINT_MAX, UINT_MAX, UINT_MAX};
+    float scores[TEXT_PROXY_RANKS] = {-INFINITY, -INFINITY, -INFINITY};
     for (uint k = 0; k < TEXT_PROXY_TOP_CANDS; ++k) {
-      const uint tok = tg_tok[k];
-      const float v = tg_exact[k];
-      if (tok < vocab_size && text_token_allowed(tok, rp.allow_mask) && text_proxy_finite(v)) {
-        if (v > best_v || (v == best_v && tok < best_tok)) {
-          best_v = v;
-          best_tok = tok;
+      uint tok = tg_tok[k];
+      float v = tg_exact[k];
+      if (tok >= vocab_size || !text_token_allowed(tok, rp.allow_mask) || !text_proxy_finite(v)) continue;
+      for (uint rank = 0; rank < TEXT_PROXY_RANKS; ++rank) {
+        if (tok == ids[rank]) break;
+        if (v > scores[rank] || (v == scores[rank] && tok < ids[rank])) {
+          const uint old_id = ids[rank];
+          const float old_score = scores[rank];
+          ids[rank] = tok;
+          scores[rank] = v;
+          tok = old_id;
+          v = old_score;
         }
       }
     }
-    ids_out[row] = (best_tok != UINT_MAX) ? best_tok : 1000u;
+    float total = 0.0f;
+    for (uint k = 0; k < TEXT_PROXY_TOP_CANDS; ++k) {
+      const uint tok = tg_tok[k];
+      if (tok < vocab_size && text_token_allowed(tok, rp.allow_mask) && text_proxy_finite(tg_exact[k]))
+        total += tg_exact[k] == scores[0] ? 1.0f : exp(tg_exact[k] - scores[0]);
+    }
+    uint count = 0;
+    for (; count < TEXT_PROXY_RANKS && ids[count] != UINT_MAX; ++count) {
+      sample_dist[row].ids[count] = ids[count];
+      const float weight = scores[count] == scores[0] ? 1.0f : exp(scores[count] - scores[0]);
+      sample_dist[row].probs[count] = weight / total;
+    }
+    const uint token = count ? ids[0] : 1000u;
+    ids_out[row] = token;
+    sample_dist[row].token = token;
+    sample_dist[row].count = count;
   }
 }
 
@@ -3580,7 +3645,7 @@ inline void text_proxy_rescore_q8_impl(device const bfloat *x, device const ucha
     if (!lane) tg_exact[cand] = exact;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (!tid) text_proxy_finalize(row, p.vocab_size, row_params, tg_tok, tg_exact, ids_out, sample_dist);
+  if (!tid) text_proxy_finalize(row, p, row_params, tg_tok, tg_exact, ids_out, sample_dist);
 }
 
 kernel void text_proxy_rescore_q8(device const bfloat *x [[buffer(0)]],
@@ -3670,5 +3735,5 @@ kernel void text_proxy_rescore_bf16(device const bfloat *x [[buffer(0)]],
     if (!lane) tg_exact[cand] = exact;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (!tid) text_proxy_finalize(row, p.vocab_size, row_params, tg_tok, tg_exact, ids_out, sample_dist);
+  if (!tid) text_proxy_finalize(row, p, row_params, tg_tok, tg_exact, ids_out, sample_dist);
 }

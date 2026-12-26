@@ -47,13 +47,7 @@ struct SpeculativeCounts final {
   bool operator==(const SpeculativeCounts &) const = default;
 };
 
-// The API's cache_salt, hashed; zero without one. KV and states are shared only within a salt.
-struct CacheSalt final {
-  uint64_t lo = 0;
-  uint64_t hi = 0;
-
-  bool operator==(const CacheSalt &) const = default;
-};
+using model::CacheSalt;
 
 // A tool call opens with `tag`, which may open another message too; `mark` ends what only a call holds next, kAnyToken
 // before fewer tokens. All kAnyToken where no call may open.
@@ -92,7 +86,7 @@ struct EngineRequest final {
   [[nodiscard]] ModelRequest modelView() const noexcept {
     return {id,           prompt,   images,     imagePixels,
             maxNewTokens, sampling, constraint, scoreTokens,
-            flags,        thinkingBudget ? &*thinkingBudget : nullptr};
+            flags,        thinkingBudget ? &*thinkingBudget : nullptr, 0, cacheSalt};
   }
 };
 

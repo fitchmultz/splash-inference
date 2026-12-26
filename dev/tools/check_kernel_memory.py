@@ -117,6 +117,12 @@ OWN: tuple[tuple[str, str, str], ...] = (
         "a row's edge table lies past the partials, which the dispatch before wrote",
     ),
     (
+        "draft_select_tree",
+        "tokens, tree",
+        "one threadgroup owns each lane's rows; its first thread reads the planned"
+        " parents and replaces each child rank with its token",
+    ),
+    (
         "draft_attention_bf16_split* draft_attention_bf16_reduce*",
         "queries",
         "a split reads the queries and writes its own partials past them; the"
@@ -175,7 +181,7 @@ OWN: tuple[tuple[str, str, str], ...] = (
         "each thread rewrites its own lane and column's taps",
     ),
     (
-        "delta_product delta_product_gate",
+        "delta_product delta_product_a3 delta_product_gate",
         "state",
         "each thread rewrites its own rows and key columns of its head's state",
     ),
@@ -185,7 +191,7 @@ OWN: tuple[tuple[str, str, str], ...] = (
         "each thread rewrites its own rows and key columns of its lane and head's state",
     ),
     (
-        "text_project_bf16_add_r* text_project_q8_add_r*",
+        "text_project_bf16_add_r* text_project_q8_add_r* text_project_q6_add_r*",
         "y",
         "each thread adds to its own elements",
     ),

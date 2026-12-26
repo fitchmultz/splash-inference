@@ -60,6 +60,7 @@ struct DraftTreeLane final {
   DraftCalibration calibration{};
   float temperature = 0.0F;
   uint64_t noise = 0;
+  bool planned = false;
 };
 
 // The vocabulary's first `leading` tokens and those from `trailing` on; the default holds every token.

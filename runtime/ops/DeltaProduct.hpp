@@ -2,6 +2,7 @@
 
 #include "metal/CommandGraph.hpp"
 #include "metal/abi/DeltaProduct.h"
+#include "ops/LaneRows.hpp"
 
 #include <array>
 #include <cstdint>
@@ -23,7 +24,7 @@ struct DeltaProductState final {
 struct DeltaProductBuffers final {
   metal::MetalBuffer packed; // Optional [rows][GDP_PACKED_WIDTH] input projection buffer.
   std::array<metal::MetalBuffer, 3> projected;
-  std::array<metal::MetalBuffer, 3> convolved;
+  std::array<metal::MetalBuffer, 3> convolved; // Unused by packed single-lane prefill.
   metal::MetalBuffer strength, decay, gate, recurrent, output;
 };
 
@@ -32,6 +33,7 @@ struct DeltaBatchLane final {
   uint32_t rowOffset = 0;
   uint32_t rows = 0;
   bool capture = false;
+  std::span<const TreeRow> tree{};
 };
 
 // A token applies one decay and three rank-one state updates per head.
@@ -39,15 +41,15 @@ struct DeltaBatchLane final {
 class DeltaProduct final {
 public:
   static constexpr std::array<uint32_t, 3> widths{GDP_Q, GDP_K, GDP_V};
+  static constexpr uint32_t prefillRows = 16;
   static constexpr uint64_t stateBytes = GDP_OUTPUT * GDP_KEY * sizeof(float);
   static void add(metal::CommandGraph &graph, const DeltaProductWeights &weights, DeltaProductState &state,
                   const DeltaProductBuffers &buffers, uint32_t rows, bool capture = false);
-  // Batched short-row (rows <= 8 per lane) packed GDP across up to 8 lanes in
-  // 2 dispatches total (delta_conv_carry_qkv_batch + delta_product_gate_batch).
+  // One convolution and one parent-ordered scan for the entire batch.
   static void addBatch(metal::CommandGraph &graph, const DeltaProductWeights &weights,
                        std::span<const DeltaBatchLane> lanes, const DeltaProductBuffers &buffers, uint32_t totalRows);
-  // A verified prefix selects its final row's snapshot slot without copying.
-  static void commit(DeltaProductState &state, uint32_t acceptedRows);
+  // One-based terminal row, not the number of ancestors for a branch.
+  static void commit(DeltaProductState &state, uint32_t terminalRow);
 };
 
 } // namespace splash::ops

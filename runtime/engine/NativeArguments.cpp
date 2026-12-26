@@ -1,6 +1,5 @@
 #include "engine/NativeArguments.hpp"
 #include "Supervision.hpp"
-#include "model/NemoChonk.hpp"
 
 #include <charconv>
 #include <cmath>
@@ -82,16 +81,16 @@ StreamedSetting parseStreamedSetting(std::string_view option, std::string_view v
   return result;
 }
 
-void requireModelRoot(std::string_view argument, NativeArguments &result) {
+bool requireModelRoot(std::string_view argument, std::filesystem::path &root) {
   std::error_code error;
-  auto &root = result.resources.modelRoot;
   root = std::filesystem::canonical(argument, error);
   if (error || !std::filesystem::is_directory(root, error))
     throw ModelRootError("MODEL_DIRECTORY must name an existing directory");
-  result.residentTarget = model::NemoChonk::isResidentRoot(root);
+  const bool resident = model::NemoChonk::isResidentRoot(root);
   if (!std::filesystem::is_directory(root / "target", error) ||
-      (!result.residentTarget && !std::filesystem::is_directory(root / "draft", error)))
+      (!resident && !std::filesystem::is_directory(root / "draft", error)))
     throw ModelRootError("MODEL_DIRECTORY must hold the model's target/ and draft/ directories");
+  return resident;
 }
 
 model::ModelDescriptor inspectModel(const std::filesystem::path &root,
@@ -111,6 +110,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     throw UsageError("serve-native requires MODEL_DIRECTORY, MAX_CONTEXT and MAX_MEMORY_BYTES");
   NativeArguments result;
   RuntimeResourcesConfig &resources = result.resources;
+  model::NemoTrunk trunk = model::NemoTrunk::Bf16;
   // Read once the model's own context is known.
   std::optional<std::string_view> relaunchContext;
   std::optional<std::filesystem::path> loopAdapter;
@@ -196,8 +196,10 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     } else if (option == "--activations") {
       resources.int8Activations = isFirst("auto", "bf16") ? ops::Int8Activations::On : ops::Int8Activations::Off;
     } else if (option == "--weights") {
-      resources.weights =
-          isFirst("original", "auto") ? model::gguf::Float16Weights::Published : model::gguf::Float16Weights::Q8_0;
+      if (value == "original") trunk = model::NemoTrunk::Bf16;
+      else if (value == "auto") trunk = model::NemoTrunk::Q8;
+      else if (value == "q6") trunk = model::NemoTrunk::Q6;
+      else throw UsageError("--weights requires original, auto or q6");
     } else if (option == "--verify-rows") {
       resources.verifyRows = isFirst("auto", "all") ? model::VerifyRows::Auto : model::VerifyRows::All;
     } else if (option == "--gpu-share") {
@@ -225,9 +227,10 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     throw UsageError("--cache-history-spacing requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
   if (!resources.cacheRoot.empty() && !resources.persistentCache)
     throw UsageError("--cache-dir requires --persistent-cache on");
-  requireModelRoot(argv[2], result);
+  const bool resident = requireModelRoot(argv[2], resources.modelRoot);
   result.maxContext = parseLimit<uint32_t>("MAX_CONTEXT", argv[3]);
-  if (result.residentTarget) {
+  if (resident) {
+    result.residentTrunk = trunk;
     if (loopAdapter || resources.persistentCache)
       throw UsageError("this target runs without a loop adapter or persistent cache");
     if (resources.lanes > model::NemoChonk::maximumLanes)
@@ -237,6 +240,9 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       throw UsageError("MAX_CONTEXT exceeds the target's native context");
     if (!result.maxContext) result.maxContext = model::NemoChonk::maximumContext;
   } else {
+    if (trunk == model::NemoTrunk::Q6)
+      throw UsageError("--weights q6 requires a NemoChonk Nano model");
+    if (trunk == model::NemoTrunk::Q8) resources.weights = model::gguf::Float16Weights::Q8_0;
     model::ModelDescriptor inspected = inspectModel(resources.modelRoot, loopAdapter);
     try {
       resources.model = model::servedFor(std::move(inspected), result.maxContext);

@@ -14,7 +14,10 @@
 // Each thread stages one column of a 32-value MXFP4 block.
 #define LATENT_EXPAND_TILE 32u
 #define LATENT_CONTRACT_TILE 64u
+// Routed INT8: two 32-value blocks per column, up to two 64-row products.
 #define LATENT_INT8_TILE 64u
+#define LATENT_INT8_THREADS (2u * LATENT_INT8_TILE)
+#define LATENT_INT8_ROWS 128u
 #define WIDE_WIDTH 3072u
 
 // One W2 output channel, and its half-open range of exceptional block IDs.
@@ -78,6 +81,10 @@ struct TextInt8GemmParams {
   uint32_t walk_tgs;
 };
 
+inline constexpr uint32_t text_int8_storage_rows(uint32_t rows) {
+  return (rows + TEXT_INT8_ROWS - 1u) / TEXT_INT8_ROWS * TEXT_INT8_ROWS;
+}
+
 // Tiled INT8 activation codes: [M / 32][K / 32][8 y][4 cx][2 half_k][4 r][4 bytes].
 inline constexpr uint64_t text_int8_tiles_codes(uint32_t groups32, uint32_t m, uint32_t k) {
   return (((uint64_t(m / TEXT_INT8_ROWS) * groups32 + k / 32u) * 8u + m % 8u) * 4u + (k / 4u) % 4u) * 32u +
@@ -104,6 +111,7 @@ struct TextSplit3Params {
   uint32_t rows;
 };
 
+#define TEXT_Q8_ARGMAX_ROWS 32u
 struct TextArgmaxParams {
   uint32_t inputs;
   uint32_t outputs;
@@ -113,7 +121,7 @@ struct TextArgmaxParams {
   uint32_t seed_lo;
   uint32_t seed_hi;
   uint32_t write_logits;
-  uint32_t row_masks[8];
+  uint32_t row_masks[TEXT_Q8_ARGMAX_ROWS];
 };
 
 struct TextLogitsFilterRow {
@@ -171,6 +179,8 @@ struct TextLogitsArgmaxParams {
 struct TextPackCacheParams {
   uint32_t width;
   uint32_t lanes;
+  uint32_t trees;
+  uint8_t parent[8][8];
 };
 
 // 2-bit unshrunk least-squares proxy draft head: 32,768 sequential base tokens
@@ -184,6 +194,7 @@ struct TextPackCacheParams {
 #define TEXT_PROXY_BLOCKS (WIDE_WIDTH / 32u)
 #define TEXT_PROXY_GPS (WIDE_WIDTH / 64u)
 #define TEXT_PROXY_TOP_CANDS 64u
+#define TEXT_PROXY_RANKS 3u
 
 struct TextProxyPackParams {
   uint32_t inputs;
@@ -204,6 +215,16 @@ struct TextProxyRescoreParams {
   uint32_t vocab_size;
   uint32_t n_cands;
   uint32_t rows;
+  uint32_t tree_mask;
+};
+
+struct TextVerifyRow {
+  uint32_t dst, source, rank;
+};
+
+struct TextVerifyRows {
+  uint32_t count;
+  TextVerifyRow rows[8 * 7];
 };
 
 struct TextProxySampleDist {

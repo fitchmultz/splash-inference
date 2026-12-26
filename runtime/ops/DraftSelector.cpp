@@ -129,6 +129,7 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
     tree.depth[lane] = l.depth;
     tree.chain[lane] = l.chain;
     tree.children[lane] = l.children;
+    tree.planned[lane] = l.planned;
     tree.slope[lane] = l.calibration.slope;
     std::ranges::copy(l.calibration.intercepts, tree.intercept[lane]);
     tree.temperature[lane] = l.temperature;

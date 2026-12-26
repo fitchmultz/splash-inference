@@ -221,6 +221,7 @@ class LauncherTests(unittest.TestCase):
                     (served.max_context, served.max_memory, served.kv_format),
                     (102400, 28 * 1024**3, "bf16"),
                 )
+                self.assertEqual(served.weights, "q6")
                 self.assertEqual(
                     served.allowed_origin, [("tauri", "localhost", None), "*"]
                 )
@@ -258,6 +259,8 @@ class LauncherTests(unittest.TestCase):
                         MODEL_ID,
                         "--kv-format",
                         "bf16",
+                        "--weights",
+                        "q6",
                         "--api-key",
                         "test-server-key",
                         "--no-webui",

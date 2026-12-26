@@ -126,7 +126,15 @@ float LookupAcceptance::rate(bool samples, uint32_t length, uint32_t depth, Look
   const uint32_t l = lengthBucket(length), d = depthBucket(depth);
   const auto a = static_cast<uint32_t>(agreement);
   const Count &count = counts_[samples][l][d][a];
-  return static_cast<float>((count.accepted + kPriorLabels * kPrior[l][d][a]) / (count.labels + kPriorLabels));
+  float prior = kPrior[l][d][a];
+  if (samples && agreement == LookupAgreement::Unknown) {
+    // A point proposal gets p(token), not the overlap of a coupled draft.
+    // Distrust short shared boilerplate most. Verbatim runs keep their prior.
+    constexpr std::array<float, kLengthBuckets> discount{0.60F, 0.65F, 0.70F, 0.85F, 0.95F, 1.0F};
+    prior *= discount[l];
+    if (source_ == Source::Workspace && length < 16) prior *= 0.8F;
+  }
+  return static_cast<float>((count.accepted + kPriorLabels * prior) / (count.labels + kPriorLabels));
 }
 
 std::vector<float> LookupAcceptance::chances(bool samples, uint32_t length, uint32_t tokens) const {

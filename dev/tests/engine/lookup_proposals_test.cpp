@@ -1,14 +1,19 @@
 // The lookup proposals' index and acceptance estimate (model::LookupIndex, LookupAcceptance), against a direct search
 // and a replayed decode trace.
 #include "TestChecks.hpp"
+#include "TestKvPool.hpp"
+#include "engine/KvCache.hpp"
 #include "model/LookupProposals.hpp"
+#include "model/SwarmLookup.hpp"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <fstream>
 #include <iostream>
+#include <numeric>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -19,6 +24,7 @@
 using splash::model::LookupAcceptance;
 using splash::model::LookupAgreement;
 using splash::model::LookupIndex;
+using splash::model::SwarmLookup;
 using splash::test::rejects;
 using splash::test::require;
 
@@ -394,6 +400,236 @@ void greedyAndSampledLanesCountApart() {
           "a greedy lane's labels moved or decayed a sampled lane's counts");
 }
 
+// Use the real cache's keys, poison checks and monotonic IDs with host-only page storage.
+struct Workspace {
+  static constexpr uint32_t page = splash::engine::KvCache::pageTokens;
+  static constexpr uint32_t target = 7;
+  splash::test::TestKvStorage storage{512, 100, 1};
+  splash::engine::KvPool pool{storage, 512};
+  splash::engine::CacheRecency recency;
+  splash::engine::KvCache cache{pool, recency};
+  SwarmLookup index;
+  std::array<splash::engine::EngineRequest, 8> requests;
+  std::array<std::vector<uint64_t>, 8> blocks;
+  uint32_t pagesRead = 0, tailsRead = 0;
+
+  Workspace() { start(target, {}); }
+
+  void start(uint32_t lane, std::vector<uint32_t> tokens, splash::engine::CacheSalt salt = {},
+             std::vector<splash::ImageSpan> images = {}) {
+    auto &request = requests[lane];
+    request.cacheSalt = salt;
+    request.prompt = std::move(tokens);
+    request.images = std::move(images);
+    blocks[lane].clear();
+    index.reset(lane, request.modelView());
+  }
+
+  void commit(uint32_t lane, uint32_t size) {
+    const auto &request = requests[lane];
+    auto &chain = blocks[lane];
+    const auto tokens = std::span(request.prompt).first(size);
+    while (chain.size() < size / page) {
+      const auto acquired = pool.acquirePages(1);
+      require(acquired.granted(), "workspace test page not acquired");
+      const uint32_t at = static_cast<uint32_t>(chain.size()) * page;
+      const auto identity = splash::engine::blockIdentity(at, page, request.images, request.cacheSalt);
+      chain.push_back(cache.insert(chain.empty() ? 0 : chain.back(), tokens.subspan(at, page),
+                                   acquired.pages[0], identity).id);
+      pool.releasePage(acquired.pages[0], false);
+    }
+    index.publish(lane, tokens, chain, request.images);
+  }
+
+  SwarmLookup::Match lookup(std::span<const uint32_t> query) {
+    pagesRead = tailsRead = 0;
+    return index.lookup(target, query, [&](uint64_t block) {
+      ++pagesRead;
+      return cache.lookupPage(block);
+    }, [&](uint32_t lane) {
+      ++tailsRead;
+      return std::span(requests[lane].prompt);
+    });
+  }
+};
+
+std::vector<uint32_t> words(uint32_t size, uint32_t first = 1000) {
+  std::vector<uint32_t> result(size);
+  std::iota(result.begin(), result.end(), first);
+  return result;
+}
+
+void workspaceCommits() {
+  Workspace w;
+  const auto tokens = words(128);
+  const auto query = std::span(tokens).first(29);
+  w.start(0, words(29));
+  w.commit(0, 29);
+  for (uint32_t end = 30; end <= 36; ++end) {
+    // The local index grows before the engine commits output. Cancelling here must not publish the new token.
+    w.requests[0].prompt.push_back(tokens[end - 1]);
+    require(w.lookup(query).count == end - 30, "uncommitted output lengthened a workspace proposal");
+    w.commit(0, end);
+    const auto match = w.lookup(query);
+    require(match.length == 29 && std::ranges::equal(match.proposals(), std::span(tokens).subspan(29, end - 29)),
+            "the prompt/output boundary lost or exposed live tokens");
+    require(w.tailsRead == (end != 32), "the live tail survived sealing or was not renewed");
+  }
+  w.index.close(0);
+  w.requests[0].prompt.clear();
+  require(w.lookup(query).count == 3 && !w.tailsRead, "a closed generation still served live output");
+  w.start(0, words(64, 7000));
+  w.commit(0, 31);
+  require(w.lookup(query).count == 3 && !w.tailsRead, "lane reuse resolved an old generation");
+  w.start(0, tokens);
+  w.commit(0, 128);
+  w.index.close(0);
+  const auto longQuery = std::span(tokens).first(95);
+  const auto cached = w.lookup(longQuery);
+  require(cached.length == 64 && std::ranges::equal(cached.proposals(), std::span(tokens).subspan(95, 7)) &&
+              w.pagesRead == 4 && !w.tailsRead,
+          "the longest cached copy did not follow exactly four pages");
+  const auto leaf = w.blocks[0].back();
+  w.cache.erase(leaf);
+  w.start(1, words(32, 8000));
+  w.commit(1, 32);
+  require(w.blocks[1].back() > leaf && !w.lookup(longQuery).count, "a reused physical page served evicted text");
+  const auto parent = w.blocks[0][1];
+  w.cache.poison(parent);
+  require(w.cache.contains(parent) && !w.cache.matchable(parent) && !w.lookup(std::span(tokens).first(68)).count,
+          "an unmatchable ancestor was read through a surviving descendant");
+  w.index.clear();
+  w.start(Workspace::target, {});
+  require(!w.lookup(query).count && !w.pagesRead, "a cache release retained workspace keys");
+}
+
+void workspaceIsolation() {
+  Workspace w;
+  const auto tokens = words(50);
+  const auto cached = std::span(tokens).first(21), tail = std::span(tokens).first(40);
+  const splash::engine::CacheSalt red{0x123456789abcdef0ULL, 0xfedcba9876543210ULL};
+  w.start(0, tokens, red);
+  w.commit(0, 50);
+  for (const auto salt : std::array<splash::engine::CacheSalt, 4>{{
+           {}, {red.lo, red.hi ^ 1}, {red.lo ^ 1, red.hi}, {red.lo ^ (1u << 29), red.hi ^ 1}}}) {
+    // The last pair has the same fingerprint seed. Neither a hash nor one half of the salt is proof of identity.
+    w.start(Workspace::target, {}, salt);
+    require(!w.lookup(cached).count && !w.lookup(tail).count && !w.pagesRead && !w.tailsRead,
+            "different cache salts shared a committed copy");
+  }
+  w.start(Workspace::target, {}, red);
+  require(w.lookup(cached).count == 7 && w.pagesRead && w.lookup(tail).count == 7 && w.tailsRead,
+          "matching full salts did not share both sources");
+  w.start(0, words(12, 3000), red);
+  w.commit(0, 12);
+  const auto old = std::span(w.requests[0].prompt).first(6);
+  require(w.lookup(old).count == 6, "fresh generation did not expose a six-token hit");
+  w.start(0, words(12, 4000), red);
+  w.commit(0, 12);
+  require(!w.lookup(words(6, 3000)).count && !w.tailsRead, "reset retained an old live handle");
+}
+
+void workspaceBoundaries() {
+  for (const bool image : {false, true}) {
+    Workspace w;
+    auto tokens = words(48);
+    std::vector<splash::ImageSpan> images;
+    for (const uint32_t at : {12u, 38u}) {
+      if (image) images.push_back({.offset = at, .tokens = 1, .gridHeight = 2, .gridWidth = 2});
+      else tokens[at] = 35;
+    }
+    w.start(0, tokens, {}, images);
+    w.commit(0, 48);
+    for (const uint32_t at : {12u, 38u}) {
+      const auto prefix = std::span(tokens);
+      require(w.lookup(prefix.first(at - 2)).count == 2 && !w.lookup(prefix.first(at)).count,
+              "a continuation crossed a control or image boundary");
+      require(!w.lookup(prefix.first(at + 6)).count && w.lookup(prefix.first(at + 7)).length == 6,
+              "a match extended through a control or image boundary");
+    }
+    w.start(Workspace::target, tokens, {}, {{.offset = 23, .tokens = 2, .gridHeight = 2, .gridWidth = 4}});
+    require(!w.lookup(std::span(tokens).first(30)).count && w.lookup(std::span(tokens).first(31)).length == 6,
+            "a text-shaped image in the querying lane participated in the match");
+  }
+}
+
+void workspaceOrdering() {
+  Workspace w;
+  const auto key = words(6);
+  const auto add = [&](uint32_t lane, uint32_t count, uint32_t copies = 1) {
+    std::vector<uint32_t> tokens;
+    for (uint32_t i = 0; i < copies; ++i) {
+      tokens.push_back(2000 + lane + 10 * i);
+      tokens.insert(tokens.end(), key.begin(), key.end());
+      tokens.insert(tokens.end(), count, 3000 + lane + 10 * i);
+    }
+    w.start(lane, tokens);
+    w.commit(lane, static_cast<uint32_t>(tokens.size()));
+  };
+  add(0, 7);
+  add(1, 7);
+  add(2, 7);
+  add(3, 1);
+  require(w.lookup(key).tokens[0] == 3002, "a newer but shorter continuation won a tie");
+  require(w.lookup(std::span(w.requests[3].prompt).first(7)).tokens[0] == 3003,
+          "a longer suffix lost to a fuller continuation");
+  require(w.lookup(std::span(w.requests[0].prompt).first(7)).tokens[0] == 3000, "oldest key was not searchable");
+  add(4, 7, 2);
+  add(5, 7, 2);
+  require(w.lookup(key).tokens[0] == 3015 && w.tailsRead == 8, "a hot set lost a live continuation");
+  add(6, 7);
+  require(w.lookup(std::span(w.requests[0].prompt).first(7)).tokens[0] == 3000 &&
+              w.lookup(std::span(w.requests[1].prompt).first(7)).tokens[0] == 3006,
+          "hit promotion did not protect a key from set-local LRU eviction");
+  require(w.lookup(key).tokens[0] == 3006 && w.tailsRead == 8, "LRU order replaced insertion order or exceeded eight ways");
+}
+
+void workspaceLatency() {
+  Workspace w;
+  const auto query = words(64);
+  // Insertion ranks span both sets: the ninth candidate must not wrap to rank zero.
+  for (uint32_t lane = 0; lane < 12; ++lane) {
+    const bool live = lane >= 8;
+    const uint32_t at = live ? 97 : 95;
+    auto tokens = words(live ? 104 : 128, 5000 + lane * 256);
+    std::ranges::copy(query, tokens.begin() + at - query.size());
+    w.start(lane % 4, tokens);
+    w.commit(lane % 4, static_cast<uint32_t>(tokens.size()));
+    if (!live) w.index.close(lane % 4);
+  }
+  constexpr size_t trials = 20000;
+  const auto measure = [&](std::string_view name, auto probe) {
+    std::vector<double> samples;
+    samples.reserve(trials);
+    for (size_t i = 0; i < trials; ++i) {
+      const auto [suffix, expected] = probe();
+      const auto start = std::chrono::steady_clock::now();
+      const auto match = w.lookup(suffix);
+      const auto end = std::chrono::steady_clock::now();
+      require(match.length == 64 && std::ranges::equal(match.proposals(), expected),
+              "the timed query missed or chose the wrong continuation");
+      samples.push_back(std::chrono::duration<double, std::micro>(end - start).count());
+    }
+    std::ranges::sort(samples);
+    const auto p99 = samples[trials * 99 / 100 - 1];
+    std::cout << "SwarmLookup, " << trials << ' ' << name << " hits: p99 " << p99 << " us\n";
+    require(p99 < 50, "workspace lookup exceeded its 50 us p99 budget");
+  };
+  measure("twelve-candidate", [&] { return std::pair{std::span(query), std::span(w.requests[3].prompt).last(7)}; });
+  require(w.pagesRead == 32 && w.tailsRead == 4, "the contested bucket did not test all twelve candidates");
+
+  std::mt19937 random(117);
+  auto corpus = words(8192, 20000);
+  std::ranges::shuffle(corpus, random);
+  w.start(6, corpus);
+  w.commit(6, static_cast<uint32_t>(corpus.size()));
+  w.index.close(6);
+  measure("random cached", [&] {
+    const size_t at = 64 + random() % (corpus.size() - 70);
+    return std::pair{std::span(corpus).first(at), std::span(corpus).subspan(at, 7)};
+  });
+}
+
 } // namespace
 
 // The lookup chain 10, 21, 22, 23, 24 joins the draft's first row and branches after it: rows 1 (10), 3 (21), 5 (22)
@@ -463,6 +699,11 @@ int main(int argc, char **argv) {
     priorTable();
     learnsFromOutcomes();
     greedyAndSampledLanesCountApart();
+    workspaceCommits();
+    workspaceIsolation();
+    workspaceBoundaries();
+    workspaceOrdering();
+    workspaceLatency();
     outcomesOfCycles();
   } catch (const std::exception &error) {
     std::cerr << "lookup_proposals_test: FAIL: " << error.what() << '\n';

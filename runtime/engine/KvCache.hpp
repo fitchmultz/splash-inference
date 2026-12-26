@@ -91,6 +91,11 @@ public:
     BlockIdentity identity;
   };
   [[nodiscard]] Key key(uint64_t blockId) const;
+  [[nodiscard]] model::LookupPage lookupPage(uint64_t blockId) const {
+    if (!matchable(blockId)) return {};
+    const auto page = key(blockId);
+    return {page.parent, page.tokens};
+  }
   [[nodiscard]] uint64_t lastUsed(uint64_t blockId) const { return block(blockId).lastUsed; }
   [[nodiscard]] Transfer transfer(uint64_t blockId) const { return block(blockId).transfer; }
   [[nodiscard]] std::vector<uint64_t> children(uint64_t blockId) const;

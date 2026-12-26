@@ -1230,6 +1230,7 @@ fields; additional fields may be added:
 
 | Field | Meaning |
 | --- | --- |
+| `instance.weights` | The selected `--weights` mode: `original` (default), `auto`, or `q6` for [NemoChonk Nano](models.md#nemochonk-nano-preview) |
 | `requests.submitted`, `completed`, `cancelled`, `timed_out`, `failed` | Native request counters since engine start; a request a stop sequence ended counts as `completed`, not `cancelled`, and one that reached its deadline (the request's `timeout` or `--request-timeout`) as `timed_out`, not `failed`, which counts the engine's own failures |
 | `active_requests` | Each request the engine holds, ordered by `id`: its `id`, `phase` (`queued`, `waiting_resources`, `waiting_prefix`, `prefill`, `decode` or `waiting_mask`), `priority`, `prompt_tokens` and how many of them are encoded (`prompt_processed`, cached ones included), `generated_tokens` of `max_new_tokens`, where a block-sparse target keeps its KV (`kv_mode`: `resident` or `spill`, only while its KV can go to the SSD), and `age_ms` since it arrived |
 | `memory_actual.current_bytes`, `peak_bytes` | Metal allocations, not process RSS |

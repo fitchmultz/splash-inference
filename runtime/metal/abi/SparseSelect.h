@@ -49,11 +49,20 @@ struct SparseRows {
 
 #define SPARSE_MAX_BATCH_ROWS 32u
 
+// Positions before first use the committed page table. The i-th set bit
+// identifies the private row at logical position first+i.
+struct SparseSuffix {
+  uint32_t first;
+  uint32_t base;
+  uint32_t ancestors;
+};
+
 struct SparseRowMeta {
   uint32_t position;
   uint32_t page_table;
   uint32_t src_row;
   uint32_t pad;
+  SparseSuffix suffix;
 };
 
 struct SparseBatchRows {
@@ -78,6 +87,7 @@ struct SparseBatchSelectParams {
 #define SPARSE_LITETOPK_MAX_ROWS 256u
 #define SPARSE_LITETOPK_SAMPLES 4096u
 #define SPARSE_LITETOPK_TILE_KEYS 64u
+#define SPARSE_LITETOPK_FILTER_KEYS (2u * SPARSE_LITETOPK_TILE_KEYS)
 #define SPARSE_LITETOPK_SAMPLE_ROWS 64u
 #define SPARSE_LITETOPK_SCORE_THREADS 128u
 #define SPARSE_LITETOPK_MAX_CANDS SPARSE_SELECT_MAX_CANDS

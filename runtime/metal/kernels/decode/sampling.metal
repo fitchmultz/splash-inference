@@ -750,7 +750,8 @@ inline void top16_scan(device const float *logits, ulong start, uint token, uint
                        thread float (&values)[SPLASH_DRAFT_CANDIDATES], thread uint (&ids)[SPLASH_DRAFT_CANDIDATES],
                        thread float &threshold) {
   constexpr uint K = SPLASH_DRAFT_CANDIDATES;
-  constexpr uint VectorTokens = 4, ChunkVectors = 16;
+  // Keep the loaded vectors and the sorted top 16 in registers together.
+  constexpr uint VectorTokens = 4, ChunkVectors = 8;
   // Vector loads need 16-byte alignment, so the run's head and tail are scalar; the logits binding must be aligned too.
   const uint head = min(uint((VectorTokens - start % VectorTokens) % VectorTokens), tokens);
   const uint vectors = (tokens - head) / VectorTokens;
@@ -970,6 +971,7 @@ kernel void draft_select_edges(
       context[i] = float(predecessor_codebook[safe_predecessor * Rank + dim]) *
                    float(row_hidden[dim]);
     }
+#pragma clang loop unroll(full)
     for (uint j = 0; j < TaskCandidates; ++j) {
       uint safe_candidate =
           min(successors[first_candidate + j], params.vocabulary - 1u);
@@ -977,6 +979,7 @@ kernel void draft_select_edges(
         successor[j][i] =
             float(successor_codebook[safe_candidate * Rank + lane + i * 32]);
     }
+#pragma clang loop unroll(full)
     for (uint j = 0; j < TaskCandidates; ++j) {
       float score = 0.0f;
       for (uint i = 0; i < Dims; ++i)
@@ -998,7 +1001,7 @@ constant constexpr uint kTreeChain = 1u << 31;
 constant constexpr uint kTreeEntries = kTreeRows * (kTreeChildren + 1);
 constant constexpr uint kNoChainToken = 0xffffffffu;
 // The part of a sampled lane's noise its draft weighs in, as its scores stray from the target's.
-constant constexpr float kDraftNoise = 0.5f;
+constant constexpr float kDraftNoise = SPLASH_DRAFT_NOISE;
 
 // A lane's candidates at each position, their probabilities after each predecessor, a sampled lane's weighed by its
 // target's noise, and its most likely ones.
@@ -1189,6 +1192,28 @@ kernel void draft_select_tree(
 
   constexpr uint Rows = SPLASH_TARGET_VERIFY_ROWS;
   static_assert(Rows <= 32, "a made row a lane");
+  // Resident verification encodes attention and recurrent ancestry in this
+  // same command. Fill its parent-closed physical rows without reranking
+  // them by sampled probabilities. Every primary is an unpruned Gumbel draw.
+  if (params.planned[lane]) {
+    if (thread_index == 0) {
+      const uint base = lane * Rows;
+      // Planned parents live in tree, leaving this lane's scratch free for candidate indices.
+      threadgroup ushort *predecessor = rows.parent;
+      predecessor[0] = 0;
+      tokens[base] = params.anchor[lane];
+      for (uint r = 1; r <= params.depth[lane]; ++r) {
+        const SplashTreeRow node = tree[base + r];
+        const uint rank = tokens[base + r];
+        const uint position = node.depth - 1;
+        const uint candidate = lattice.likeliest[position][predecessor[node.parent]][rank];
+        predecessor[r] = ushort(candidate);
+        tokens[base + r] = lattice.ids[position][candidate];
+      }
+      sizes[lane] = 1 + params.depth[lane];
+    }
+    return;
+  }
   // The first simdgroup grows the tree; lane 0 alone writes, seen by the others past the simdgroup barrier.
   if (simd_group == 0) {
     device const uint *chain =

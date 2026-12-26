@@ -11,6 +11,7 @@
 #define GDP_VALUE 64u
 #define GDP_STEPS 3u
 #define GDP_TAPS 4u
+#define GDP_A3_ROWS 8u
 #define GDP_Q (GDP_HEADS * GDP_KEY)
 #define GDP_K (GDP_HEADS * GDP_STEPS * GDP_KEY)
 #define GDP_V (GDP_HEADS * GDP_STEPS * GDP_VALUE)
@@ -53,6 +54,7 @@ struct DeltaGateParams {
 };
 
 #define GDP_MAX_BATCH_LANES 8u
+#define GDP_MAX_BATCH_ROWS 8u
 
 struct DeltaLaneMeta {
   uint32_t row_offset;
@@ -61,13 +63,11 @@ struct DeltaLaneMeta {
   uint32_t read_slot;
 };
 
-struct DeltaBatchConvParams {
+struct DeltaBatchParams {
   uint32_t lanes;
   float query_scale;
   DeltaLaneMeta lane[GDP_MAX_BATCH_LANES];
-};
-
-struct DeltaBatchScanParams {
-  uint32_t lanes;
-  DeltaLaneMeta lane[GDP_MAX_BATCH_LANES];
+  // 0..2 are the committed carry, 3..10 the lane's raw projected rows.
+  // For non-root rows the penultimate tap identifies the parent snapshot.
+  uint8_t taps[GDP_MAX_BATCH_LANES][GDP_MAX_BATCH_ROWS][GDP_TAPS];
 };

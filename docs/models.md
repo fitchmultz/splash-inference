@@ -226,10 +226,15 @@ samples a cutoff, then scores every eligible key. Rows with too few or too
 many candidates repeat the full selection, with ties going to earlier keys.
 The routed experts use the original MXFP4 codes. By default
 (`--weights original`), the linear trunk stays in unquantized BF16; pass
-`--weights auto` to load the dense/GDP/attention/FFN trunk projections and
-target LM head as symmetric block-32 Q8_0 with FP16 scales (~3.7 GiB lower memory and faster
-decode) while keeping embeddings, expert routers, indexer head weights, norms
-and vision encoder in BF16. `--expert-memory` (`auto`, `off`, or a size such as
+`--weights auto` to load the trunk projections, target LM head and embeddings
+as block-32 Q8 with FP16 scales.
+`--weights q6` packs the target GDP, dense FFN, attention query and output,
+and routed down and up projections in three aligned planes with one FP16
+scale per 32 values (Q6_G32). It keeps the sparse KV and index projections
+in BF16, and uses the same head, embeddings and predictor as `auto`.
+Already quantized GGUF projections keep their Q8 codes. Expert routers,
+indexer head weights, norms and the vision encoder stay in BF16.
+`--expert-memory` (`auto`, `off`, or a size such as
 `28G`) streams the 29 layers of routed MXFP4 experts from the consolidated
 safetensors or GGUF shards through an ARC GPU cache (overlapped with each
 layer's mixer and shared FFN via shortcut routing, with next-layer read-ahead
@@ -237,11 +242,15 @@ during prefill), fitting Nano on 64 GiB Macs (~39 GiB Metal memory at
 `--expert-memory 28G --weights auto`). On Macs whose budget holds the full
 checkpoint, `auto` keeps all experts resident. Each decode lane may run
 directly, draft up to three tokens with the built-in predictor, or copy up to
-seven from a matching prompt suffix. The decoder uses observed acceptance
-and cycle times to choose a prefix for each lane, including batches of four to
-eight requests. The predictor's 2-bit proxy head shares 32,768 base tokens
-and keeps up to 512 more per lane. Target verification retains the recurrent
-state of the accepted prefix and uses rejection sampling at `temperature > 0`.
+seven tokens that followed a matching suffix in this request or another
+request with the same `cache_salt`. Requests without a salt share the default
+workspace. SwarmLookup indexes committed text in cached pages and active
+lanes, stopping at control tokens and images. The decoder measures local and
+workspace acceptance separately and uses cycle times to choose one prefix
+per lane, including batches of four to eight requests. The predictor's 2-bit
+proxy head shares 32,768 base tokens and keeps up to 512 more per lane.
+Target verification retains the recurrent state of the accepted prefix and
+uses rejection sampling at `temperature > 0`.
 
 The server uses Tekken v15 for chat and tool history. Direct answers and
 greedy decoding are the defaults. Set `reasoning_effort` to `low`, `high`

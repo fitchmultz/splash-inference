@@ -2,6 +2,8 @@
 // (model::StepCosts, model::CostLine), each against an independent computation of the same rule.
 #include "TestChecks.hpp"
 #include "TestLanes.hpp"
+#include "metal/abi/Sampling.h"
+#include "model/LookupProposals.hpp"
 #include "model/Model.hpp"
 #include "model/NemoChonk.hpp"
 #include "model/RowCosts.hpp"
@@ -28,6 +30,8 @@
 
 using splash::model::CostLine;
 using splash::model::ExecutionLimits;
+using splash::model::MtpBudget;
+using splash::model::MtpTree;
 using splash::model::StepCosts;
 using splash::model::VerifyBudget;
 using splash::test::rejects;
@@ -1350,6 +1354,347 @@ void costLinePastEightLanes() {
   require(line.line(64, false).has_value(), "a cycle of 64 lanes was no sample");
 }
 
+MtpTree branchingDraft() {
+  return MtpTree::build({{{0.63F, 0.24F, 0.10F}, {0.60F, 0.32F, 0.05F}, {0.75F, 0.15F, 0.10F}}}, 3);
+}
+
+void treeRows() {
+  using Costs = splash::model::RowCosts<kLanes>;
+  const auto tree = branchingDraft();
+  require(tree.count == 8 && tree.passes() == 3, "branches cost extra MTP passes");
+  const std::array<float, 8> expected{1, 0.63F, 0.378F, 0.2835F, 0.24F, 0.2016F, 0.10F, 0.0567F};
+  for (uint32_t r = 1; r < tree.count; ++r) {
+    const auto &row = tree.rows[r];
+    require(row.parent < r && !tree.ranks[row.parent] && row.depth == tree.rows[row.parent].depth + 1 &&
+                row.ancestors == (tree.rows[row.parent].ancestors | (1u << r)) &&
+                std::abs(tree.reach[r] - expected[r]) < 1e-6,
+            "tree lost parent closure, reach order or an alternative leaf");
+  }
+  std::array<Costs::Options, kLanes> lanes;
+  for (auto &lane : lanes) lane.offer(tree);
+  auto price = [](uint32_t n, uint32_t rows, uint32_t d) { return 12.0 + d * 0.1 + n * rows * 0.08; };
+  Costs costs(kLanes);
+  for (uint32_t n : {1u, 2u, 4u, 8u}) {
+    for (uint32_t d = 0; d <= 3; ++d)
+      for (uint32_t rows = n; rows <= 8 * n; ++rows) {
+        costs.observe(n, false, {.rows = rows, .maxDepth = d}, n, price(n, rows, d));
+        if (d) costs.observe(n, false, {.rows = rows, .maxDepth = d, .branched = true}, n, price(n, rows, d));
+      }
+    const auto plan = costs.choose(std::span(lanes).first(n), 64, false);
+    const uint32_t perLane = n == 1 ? 8 : n == 2 ? 7 : n == 4 ? 6 : 2;
+    require(plan.rows == perLane * n && plan.maxDepth == std::min(3u, perLane - 1),
+            "MoE cost did not expand narrow trees and prune wide batches at width " + std::to_string(n));
+  }
+  // Compete against an exhaustive enumeration of whole prefixes, including
+  // a shallow lane whose best sibling outranks the next primary.
+  lanes[1].offer(MtpTree::build({{{0.4F, 0.35F, 0.2F}, {0.3F, 0.2F, 0.1F}, {}}}, 2));
+  for (double p : {0.92, 0.8, 0.15}) lanes[0].lookup.append(p);
+  for (uint32_t cap = 2; cap <= 16; ++cap) {
+    const auto plan = costs.choose(std::span(lanes).first(2), cap, false, 100.0);
+    double best = 0.0;
+    for (const auto *a : {&lanes[0].lookup, &lanes[0].draftTree, &lanes[0].draftSpine})
+      for (const auto *b : {&lanes[1].draftTree, &lanes[1].draftSpine})
+        for (uint32_t i = 0; i <= a->count; ++i)
+          for (uint32_t j = 0; j <= b->count && 2 + i + j <= cap; ++j) {
+            const auto d = std::max(a == &lanes[0].lookup ? 0u : a->passes[i], b->passes[j]);
+            best = std::max(best, (2 + a->expected[i] + b->expected[j]) / price(2, 2 + i + j, d));
+          }
+    const auto a = plan.picks[0], b = plan.picks[1];
+    const auto tokens = [](const Costs::Options &lane, Costs::Pick pick) {
+      const auto &chain = pick.source == Costs::Source::Local ? lane.lookup
+                          : pick.source == Costs::Source::Tree ? lane.draftTree : lane.draftSpine;
+      return chain.expected[pick.depth];
+    };
+    const double actual = 2 + tokens(lanes[0], a) + tokens(lanes[1], b);
+    require(std::abs(actual / plan.milliseconds - best) < 1e-10, "joint tree prefix optimum disagrees with enumeration");
+  }
+
+  MtpBudget budget;
+  MtpBudget::Forecast forecast;
+  const auto before = budget.plan(forecast, false, 3);
+  const auto sampled = budget.plan(forecast, true, 3);
+  require(std::abs(before.reach[3] - std::pow(before.reach[1], 3)) < 1e-6,
+          "built-in MTP inherited the external draft's depth penalty");
+  const std::array<uint32_t, 3> ids{10, 11, 12};
+  const std::array q{forecast.spine[0], 0.1F, 0.05F};
+  for (uint32_t i = 0; i < VerifyBudget::kRefitCycles; ++i) {
+    budget.observe(forecast, false, tree, 0, 11, ids, q);
+    budget.observe(forecast, false, tree, 4, 12, ids, q); // Reached leaf, never a spine parent.
+  }
+  const auto trained = budget.plan(forecast, false, 3);
+  require(trained.ranks[1] == 0 && trained.ranks[2] == 1 && trained.reach[2] > trained.reach[1] &&
+              budget.plan(forecast, true, 3).reach == sampled.reach &&
+              forecast.spine[1] == q[0] && forecast.spine[2] == q[0],
+          "MTP rank evidence crossed sampling modes or trained after leaving the spine");
+}
+
+void independentSpines() {
+  using Costs = splash::model::RowCosts<kLanes>;
+  const auto tree = MtpTree::build({{{0.5F, 0.45F, 0.05F}, {0.8F, 0.1F, 0.1F}, {0.75F, 0.2F, 0.05F}}}, 3);
+  const auto spine = tree.spine(3);
+  require(tree.ranks[2] == 1 && spine.count == 4 && spine.passes() == 3 && spine.reach[2] == tree.reach[3] &&
+              spine.reach[3] == tree.reach[4],
+          "a sorted leaf displaced a primary");
+  for (uint32_t r = 1; r < spine.count; ++r)
+    require(!spine.ranks[r] && spine.rows[r].parent == r - 1 && spine.rows[r].ancestors == (2u << r) - 1,
+            "the compact spine retained physical branch positions");
+
+  Costs costs(2);
+  std::array<Costs::Options, 2> lanes{};
+  lanes[0].offer(tree);
+  const auto one = std::span(lanes).first(1);
+  for (uint32_t d = 3; d; --d) {
+    costs.observe(1, false, {.rows = d + 2, .maxDepth = d, .branched = true}, 1, 60.0);
+    const auto probe = costs.choose(one, 8, false);
+    require(!probe.branched && probe.rows == d + 1 && probe.maxDepth == d && probe.picks[0].depth == d &&
+                probe.picks[0].source == Costs::Source::Draft,
+            "a sorted sibling blocked a contiguous depth probe");
+    costs.observe(1, false, probe, 1, 10.0 + d);
+  }
+  const auto best = costs.choose(one, 8, false);
+  require(!best.branched && best.maxDepth == 3 && best.milliseconds == 13.0,
+          "a slow tree contaminated the contiguous depth's price");
+
+  // Two one-pass primaries and a single lane with a sibling have identical
+  // row counts and depths. The slower tree predicts more hits.
+  lanes[1].draftSpine.append(0.2);
+  costs.observe(2, false, {.rows = 4, .maxDepth = 1}, 2, 10.0);
+  costs.observe(2, false, {.rows = 4, .maxDepth = 2}, 2, 12.0);
+  costs.observe(2, false, {.rows = 4, .maxDepth = 1, .branched = true}, 2, 60.0);
+  const auto two = costs.choose(lanes, 4, false, 10.0);
+  require(!two.branched && two.maxDepth == 1 && two.picks[0].depth == 1 && two.picks[1].depth == 1,
+          "a more likely tree displaced an equally wide, affordable spine batch");
+}
+
+void sampledCalibration() {
+  MtpBudget budget;
+  MtpBudget::Forecast forecast;
+  const auto tree = budget.plan(forecast, true, 3);
+  const std::array<uint32_t, 3> ids{10, 11, 12};
+  const std::array q{0.01F, 0.8F, 0.19F};
+  for (uint32_t i = 0; i < 64; ++i) budget.observe(forecast, true, tree, 0, 10, ids, q);
+  const auto high = budget.plan({{0.99F, 0.01F, 0.01F}}, true, 3);
+  const auto low = budget.plan({{0.01F, 0.99F, 0.99F}}, true, 3);
+  require(high.reach == low.reach && high.reach[1] > 0.98F &&
+              std::abs(high.reach[2] / high.reach[1] - tree.reach[1]) < 1e-6,
+          "sampled overlap followed the sampled token's mass or trained an unreached depth");
+  for (uint32_t i = 0; i < 256; ++i) budget.observe(forecast, true, tree, 0, 11, ids, q);
+  const auto miss = budget.plan(forecast, true, 1);
+  require(!miss.ranks[1] && miss.ranks[2] == 1 && miss.reach[2] > miss.reach[1],
+          "a likely sampled residual preceded its primary");
+  for (uint32_t i = 0; i < 100; ++i) budget.observe(forecast, true, tree, 0, 12, ids, q);
+  const auto changed = budget.plan(forecast, true, 1);
+  require(changed.reach[3] > changed.reach[2], "stale sibling hits outweighed the recent residual distribution");
+}
+
+void dflashWidths() {
+  using splash::model::DFlashBudget;
+  using Costs = splash::model::RowCosts<kLanes>;
+  DFlashBudget budget;
+  for (uint32_t n = 1; n <= kLanes; ++n) {
+    const auto cap = DFlashBudget::cap(n);
+    const auto tree = budget.tree(cap);
+    require(tree.count == cap + 1 && tree.child(0, 0) == 1 && tree.child(0, 1) < tree.count,
+            "missing DFlash branch");
+    std::vector<Costs::Options> options(n);
+    for (auto &lane : options) {
+      for (uint32_t j = 0; j < cap; ++j) lane.draftSpine.append(budget.primary(j));
+      lane.offerBranches(tree);
+    }
+    Costs costs(kLanes, true);
+    costs.observe(n, false, {.rows = n}, n, 10);
+    // Measure two opposite prices for the same verify rows. Every width can
+    // use the full horizon, but the anchor can also win without a cooldown.
+    for (uint32_t rows = n + 1; rows <= n * (1 + cap); ++rows)
+      for (bool branch : {false, true})
+        costs.observe(n, false, {.rows = rows, .maxDepth = 1, .branched = branch}, rows, branch ? 50 : 11);
+    const auto plan = costs.choose(options, n * Costs::kBlockRows, false);
+    require(plan.rows == n * (1 + cap) && plan.maxDepth == 1 && !plan.branched, "DFlash width or pass mispriced");
+    require(costs.choose(options, n * Costs::kBlockRows, false, 10).rows == n,
+            "DFlash exceeded the measured cycle bound");
+    for (uint32_t j = 0; j < 12; ++j)
+      costs.observe(n, false, {.rows = plan.rows, .maxDepth = 1, .branched = true}, plan.rows, 1);
+    const auto branched = costs.choose(options, n * Costs::kBlockRows, false);
+    require(branched.branched && branched.rows == plan.rows && branched.maxDepth == 1,
+            "DFlash could not spend the lane budget on a cheap tree");
+  }
+  const auto before = budget.primary(1);
+  for (uint32_t i = 0; i < 8; ++i) budget.observe(0, false, true);
+  require(budget.primary(1) == before && budget.tree(4).child(0, 1) == 2, "DFlash trained an unreached depth");
+}
+
+void sampledDFlashBranch() {
+  using splash::model::NemoProposalDist;
+  // Physical row four follows the root's sibling at row two, not row
+  // three. It uses lattice position one, predecessor candidate two.
+  MtpTree tree;
+  tree.count = 5;
+  tree.rows = {{{1, SPLASH_TREE_ROOT, 0}, {3, 0, 1}, {5, 0, 1}, {11, 1, 2}, {21, 2, 2}}};
+  tree.ranks[2] = 1;
+  constexpr uint32_t k = SPLASH_DRAFT_CANDIDATES;
+  std::array<uint32_t, 2 * k> ids{};
+  for (uint32_t i = 0; i < ids.size(); ++i) ids[i] = i;
+  std::array<float, 2 * k> unary{};
+  std::fill(unary.begin() + k + 3, unary.end(), -INFINITY);
+  std::array<float, 2 * k * k> edges{};
+  edges[(k + 2) * k + 1] = 0.5F * std::log(2.0F);
+  std::array<uint32_t, 5> tokens{99, 1, 2, k, k + 1};
+  std::array<float, k> probs{};
+  const auto dist = NemoProposalDist::dflash(4, tree, tokens, ids, unary, edges, 1, probs);
+  require(dist.token == k + 1 && dist.candidates.front() == k && std::abs(probs[1] - 0.5F) < 1e-6F &&
+              std::abs(probs[0] - 0.25F) < 1e-6F, "wrong DFlash parent, depth or Gumbel temperature");
+  const auto walk = tree.walk([&](uint32_t row) {
+    return std::optional{row == 0 ? 2u : row == 2 ? dist.token : 999u};
+  }, [&](uint32_t row) { return tokens[row]; }, [](uint32_t) { return true; });
+  require(walk.terminal == 4 && walk.bonus == 999, "DFlash residual branch lost its continuation");
+}
+
+void sampledSpineAndResidual() {
+  using splash::model::NemoProposalDist;
+  // Exactly enumerate the proposal and rejection uniforms in sixteenths.
+  // Token 4 is outside the tree but in q; token 5 is outside q entirely.
+  constexpr std::array p{2, 6, 4, 1, 2, 1};
+  constexpr std::array q{6, 4, 3, 2, 1};
+  const auto tree = MtpTree::build({{{0.5F, 0.25F, 0.125F}, {}, {}}}, 1);
+  std::array<double, p.size()> emitted{};
+  double chain = 0, branches = 0;
+  for (uint32_t primary = 0; primary < q.size(); ++primary) {
+    std::array<uint32_t, q.size()> ids{primary};
+    uint32_t rank = 1;
+    for (uint32_t i = 0; i < q.size(); ++i)
+      if (i != primary) ids[rank++] = i;
+    std::array<float, q.size()> probs{};
+    for (uint32_t i = 0; i < q.size(); ++i) probs[i] = q[ids[i]] / 16.0F;
+    const NemoProposalDist draft{primary, ids, probs};
+    for (int i = 0; i < q[primary]; ++i) {
+      std::vector<NemoProposalDist::Entry> target;
+      for (uint32_t j = 0; j < p.size(); ++j) target.push_back({j, p[j] / 16.0});
+      if (draft.acceptOrResidual(target, (i + 0.5) / q[primary])) {
+        chain += 1.0 / 16;
+        target = {{primary, 1.0}};
+      }
+      for (const auto [token, probability] : target) {
+        const double mass = probability / 16;
+        uint32_t draws = 0;
+        const auto walk = tree.walk([&](uint32_t row) {
+          ++draws;
+          return std::optional{row ? 99u : token};
+        }, [&](uint32_t row) { return ids[tree.ranks[row]]; }, [](uint32_t) { return true; });
+        if (walk.terminal) {
+          require(draws == 2 && walk.bonus == 99, "a verified residual leaf lost or redrew its bonus");
+          emitted[ids[tree.ranks[walk.terminal]]] += mass;
+          branches += mass;
+        } else {
+          require(draws == 1 && walk.bonus == token, "a residual miss drew another target token");
+          emitted[token] += mass;
+        }
+      }
+    }
+  }
+  for (uint32_t i = 0; i < p.size(); ++i)
+    require(std::abs(emitted[i] - p[i] / 16.0) < 1e-12, "sampled tree changed the target marginal");
+  require(chain == 11.0 / 16 && branches > chain && std::abs(branches - 0.8625) < 1e-12,
+          "residual leaves did not add their mass to speculative acceptance");
+}
+
+void residualRowPricing() {
+  using Costs = splash::model::RowCosts<kLanes>;
+  MtpBudget budget;
+  MtpBudget::Forecast forecast;
+  const auto prior = budget.plan(forecast, true, 1);
+  const double miss = 1.0 - prior.reach[1];
+  require(std::abs(prior.reach[2] / miss - 0.08) < 1e-6 && std::abs(prior.reach[3] / miss - 0.04) < 1e-6,
+          "leaf priors were priced as unconditional hits");
+  std::array<Costs::Options, 1> lanes{};
+  auto &lane = lanes.front();
+  Costs costs(1);
+  lane.offer(budget.plan(forecast, true, 3));
+  for (uint32_t i = 0; i < 2 * Costs::kExploreCycles; ++i) {
+    const auto plan = costs.choose(lanes, 8, false);
+    require(plan.rows == plan.maxDepth + 1, "a cold or periodic probe paid for unprofitable leaves");
+    costs.observe(1, false, plan, 1, 12.0 + plan.rows);
+  }
+  const std::array<uint32_t, 3> ids{10, 11, 12};
+  const std::array q{0.8F, 0.1F, 0.05F};
+  auto pruned = prior;
+  pruned.count = 2;
+  for (uint32_t i = 0; i < 20; ++i) budget.observe(forecast, true, pruned, 0, 10, ids, q);
+  const auto accepted = budget.plan(forecast, true, 1);
+  require(accepted.reach[1] > prior.reach[1] &&
+              std::abs(accepted.reach[2] / (1 - accepted.reach[1]) - 0.08) < 1e-6,
+          "spine accepts failed to train the spine alone");
+  for (uint32_t i = 0; i < 12; ++i) budget.observe(forecast, true, pruned, 0, 11, ids, q);
+  const auto trained = budget.plan(forecast, true, 1);
+  require(trained.reach[2] > prior.reach[2] && trained.reach[3] < prior.reach[3],
+          "a pruned sibling could not learn from actual residual draws");
+  lane.offer(trained);
+  costs.observe(1, false, {.rows = 3, .maxDepth = 1, .branched = true}, 2, 14.1);
+  costs.observe(1, false, {.rows = 4, .maxDepth = 1, .branched = true}, 2, 16.0);
+  require(costs.choose(lanes, 8, false).rows == 3, "a profitable measured residual leaf stayed pruned");
+  costs.observe(1, false, {.rows = 3, .maxDepth = 1, .branched = true}, 2, 30.0);
+  costs.observe(1, false, {.rows = 4, .maxDepth = 1, .branched = true}, 2, 30.0);
+  require(costs.choose(lanes, 8, false).rows == 2, "a slow measured residual leaf displaced the spine");
+
+  for (bool workspace : {false, true}) {
+    lanes = {};
+    lane.offer(budget.plan(forecast, true, 3));
+    auto &copy = workspace ? lane.workspace : lane.lookup;
+    const splash::model::LookupAcceptance acceptance;
+    for (uint32_t j = 0; j < 7; ++j)
+      copy.append(acceptance.rate(true, 64, j, splash::model::LookupAgreement::Unknown));
+    for (uint32_t i = 0; i < 2 * Costs::kExploreCycles; ++i) {
+      const auto plan = costs.choose(lanes, 8, false);
+      require(plan.rows == 8 && plan.picks[0].source == (workspace ? Costs::Source::Workspace : Costs::Source::Local),
+              "an alternative leaf or probe displaced a seven-token verbatim copy");
+      costs.observe(1, false, plan, 8, 18.0);
+    }
+  }
+}
+
+void exactTreeWalk() {
+  const auto full = branchingDraft();
+  const std::array<uint32_t, 8> ids{0, 1, 2, 3, 4, 5, 6, 7};
+  for (uint32_t size = 1; size <= full.count; ++size) {
+    auto tree = full;
+    tree.count = size;
+    // A target draw streams one result at a time. Different truncations may
+    // stop earlier but must consume exactly the same prefix of AR draws.
+    for (uint32_t seed = 0; seed < 512; ++seed) {
+      std::mt19937_64 ar(seed), target(seed);
+      auto draw = [&](uint32_t parent, auto &rng) {
+        std::array<double, 10> weights{};
+        weights[8] = 0.25;
+        weights[9] = 0.001;
+        for (uint32_t i = 1; i < full.count; ++i)
+          if (full.rows[i].parent == parent) weights[ids[i]] = 1.0 / (1 + full.ranks[i]);
+        if (seed % 3 == 0) weights[1] = 0; // Mask a primary, leaving siblings eligible.
+        const auto peak = std::ranges::max_element(weights);
+        if (seed % 2 == 0) return static_cast<uint32_t>(peak - weights.begin());
+        for (double &weight : weights)
+          if (weight < 0.005 * *peak) weight = 0;
+        return std::discrete_distribution<uint32_t>(weights.begin(), weights.end())(rng);
+      };
+      std::vector<uint32_t> emitted;
+      const auto walk = tree.walk([&](uint32_t row) { return std::optional{draw(row, target)}; },
+                                  [&](uint32_t row) { return ids[row]; }, [&](uint32_t id) {
+                                    emitted.push_back(id);
+                                    return true;
+                                  });
+      require(walk.bonus && emitted.size() == tree.rows[walk.terminal].depth, "walk lost its terminal or bonus");
+      emitted.push_back(*walk.bonus);
+      uint32_t parent = 0;
+      for (uint32_t token : emitted) {
+        require(token == draw(parent, ar), "tree changed a greedy or sampled target draw");
+        parent = token;
+      }
+      require(target == ar, "tree sampled a rejected branch or redrew a bonus");
+    }
+  }
+  const auto stopped = full.walk([](uint32_t) { return std::optional{4u}; }, [&](uint32_t r) { return ids[r]; },
+                                 [](uint32_t) { return false; });
+  require(!stopped.terminal && stopped.bonus == 4, "a mask-changing stop advanced the GDP slot");
+}
+
 void residentRows() {
   using Costs = splash::model::RowCosts<kLanes>;
   splash::model::DraftAcceptance<3> acceptance;
@@ -1374,7 +1719,7 @@ void residentRows() {
   require(costs.choose({}, 64, false).rows == 0, "a terminal batch requested verification");
   for (uint32_t n = 1; n <= kLanes; ++n) {
     auto &lane = lanes[n - 1];
-    for (uint32_t j = 0; j < 3; ++j) lane.draft.append(0.9);
+    for (uint32_t j = 0; j < 3; ++j) lane.draftSpine.append(0.9);
     const auto batch = std::span(lanes).first(n);
     require(costs.choose(batch, 64, false, 100.0).rows == n, "unpriced rows delayed a waiting prompt");
     if (n >= 4) {
@@ -1393,7 +1738,8 @@ void residentRows() {
     require(choice.rows == 4 * n && choice.maxDepth == 3 && choice.milliseconds == 25.0,
             "a cheaper later row count was not priced");
     for (uint32_t i = 0; i < n; ++i)
-      require(choice.picks[i].depth == 3 && !choice.picks[i].lookup, "a wide lane could not draft three rows");
+      require(choice.picks[i].depth == 3 && choice.picks[i].source == Costs::Source::Draft,
+              "a wide lane could not draft three rows");
     require(costs.choose(batch, 64, false, 19.0).rows == n, "an over-budget step lost its anchors or drafted");
     require(costs.choose(batch, 64, true, 26.0).rows == n, "constrained steps borrowed another policy's prices");
   }
@@ -1408,13 +1754,14 @@ void residentRows() {
   // whole chain there and still give the non-copying lane its best prefix.
   lanes = {};
   for (uint32_t j = 0; j < 7; ++j) lanes[7].lookup.append(0.99);
-  lanes[7].draft.append(1.0);
-  lanes[2].draft.append(0.95);
-  lanes[2].draft.append(0.85);
-  lanes[2].draft.append(0.05);
+  lanes[7].draftSpine.append(1.0);
+  lanes[2].draftSpine.append(0.95);
+  lanes[2].draftSpine.append(0.85);
+  lanes[2].draftSpine.append(0.05);
   Costs mixed(kLanes);
   const auto cold = mixed.choose(lanes, 64, false);
-  require(cold.picks[7].lookup && cold.maxDepth == 2, "a cold width blocked lookup or counted its copies as passes");
+  require(cold.picks[7].source == Costs::Source::Local && cold.maxDepth == 2,
+          "a cold width blocked lookup or counted its copies as passes");
   mixed.observe(8, false, cold, 8, 21.0);
   auto noCopy = lanes;
   noCopy[7].lookup = {};
@@ -1426,13 +1773,104 @@ void residentRows() {
     for (uint32_t rows = 8 + depth; rows <= 15 + depth; ++rows)
       mixed.observe(8, false, {.rows = rows, .maxDepth = depth}, 8, !depth ? 20.0 : rows == 18 ? 30.0 : 21.0);
   const auto choice = mixed.choose(lanes, 64, false);
-  require(choice.rows == 17 && choice.maxDepth == 2 && choice.picks[7].lookup && choice.picks[7].depth == 7 &&
-              !choice.picks[2].lookup && choice.picks[2].depth == 2,
+  require(choice.rows == 17 && choice.maxDepth == 2 && choice.picks[7].source == Costs::Source::Local &&
+              choice.picks[7].depth == 7 && choice.picks[2].source == Costs::Source::Draft && choice.picks[2].depth == 2,
           "the measured mixed cycle did not choose seven copied and two predicted rows");
   const auto copyOnly = mixed.choose(lanes, 64, false, 20.0);
   require(copyOnly.maxDepth == 0 && copyOnly.rows == 15 && copyOnly.picks[7].depth == 7,
           "a copy-only cycle paid the predictor cost");
   require(mixed.choose(lanes, 12, false).rows == 12, "a mixed cycle exceeded its workspace");
+}
+
+void workspaceRows() {
+  using Costs = splash::model::RowCosts<kLanes>;
+  using Source = Costs::Source;
+  using splash::model::LookupAcceptance;
+  using splash::model::LookupAgreement;
+  constexpr auto unknown = LookupAgreement::Unknown;
+  constexpr std::array verified{unknown, unknown, unknown};
+  {
+    LookupAcceptance local, workspace(LookupAcceptance::Source::Workspace);
+    std::array<Costs::Options, 1> lanes{};
+    lanes[0].offer(MtpBudget{}.plan({}, true, 3));
+    for (uint32_t j = 0; j < 7; ++j) {
+      lanes[0].lookup.append(local.rate(true, 12, j, unknown));
+      lanes[0].workspace.append(workspace.rate(true, 12, j, unknown));
+    }
+    require(workspace.rate(true, 12, 0, unknown) < local.rate(true, 12, 0, unknown) &&
+                local.rate(true, 12, 0, unknown) < local.rate(false, 12, 0, unknown) &&
+                Costs(1).choose(lanes, 8, false).picks[0].source == Source::Draft,
+            "a short point-mass copy displaced the coupled sampled spine");
+  }
+  for (const bool sampled : {false, true}) {
+    Costs costs(1);
+    LookupAcceptance local, workspace(LookupAcceptance::Source::Workspace);
+    for (uint32_t rows = 1; rows <= 4; ++rows) {
+      costs.observe(1, false, {.rows = rows}, rows, 21.0);
+      if (rows > 1) costs.observe(1, false, {.rows = rows, .maxDepth = rows - 1}, rows, 20.0);
+    }
+    const auto choose = [&](double bound) {
+      std::array<Costs::Options, 1> lanes{};
+      for (uint32_t depth = 0; depth < verified.size(); ++depth) {
+        lanes[0].lookup.append(local.rate(sampled, 6, depth, unknown));
+        lanes[0].workspace.append(workspace.rate(sampled, 6, depth, unknown));
+        lanes[0].draftSpine.append(0.9);
+      }
+      return costs.choose(lanes, 4, false, bound);
+    };
+    const auto prior = local.rate(sampled, 6, 0, unknown);
+    const auto otherPrior = workspace.rate(!sampled, 6, 0, unknown);
+    const auto workspacePrior = workspace.rate(sampled, 6, 1, unknown);
+    for (unsigned i = 0; i < 64; ++i) workspace.observe(sampled, 6, verified, 3);
+    const auto copy = choose(21.0);
+    require(copy.rows == 4 && !copy.maxDepth && copy.picks[0].source == Source::Workspace &&
+                copy.milliseconds == 21.0,
+            "measured throughput did not favor the reliable workspace chain");
+    require(choose(20.0).picks[0].source == Source::Draft && choose(19.0).rows == 1,
+            "workspace rows ignored the waiting prompt's time bound");
+    const auto second = workspace.rate(sampled, 6, 1, unknown);
+    for (unsigned i = 0; i < 256; ++i) workspace.observe(sampled, 6, verified, 0);
+    const auto draft = choose(21.0);
+    require(draft.picks[0].source == Source::Draft && draft.maxDepth == 3 && draft.rows == 4,
+            "workspace rejections did not return the lane to MTP");
+    const auto decayed = workspace.rate(sampled, 6, 1, unknown);
+    require(local.rate(sampled, 6, 0, unknown) == prior && workspace.rate(!sampled, 6, 0, unknown) == otherPrior &&
+                decayed < second && decayed > workspacePrior,
+            "rejection trained the other chain, sampling mode or an untested depth");
+    for (unsigned i = 0; i < 64; ++i) local.observe(sampled, 6, verified, 3);
+    require(choose(21.0).picks[0].source == Source::Local, "local acceptance was lost to workspace rejections");
+  }
+
+  Costs costs(1);
+  for (uint32_t rows = 1; rows <= 3; ++rows) costs.observe(1, false, {.rows = rows}, rows, 20.0);
+  std::array<Costs::Options, 1> lanes{};
+  for (double p : {0.99, 0.01}) lanes[0].lookup.append(p);
+  for (double p : {0.80, 1.00}) lanes[0].workspace.append(p);
+  require(costs.choose(lanes, 2, false, 20.0).picks[0].source == Source::Local,
+          "the first row was priced from the wrong copy");
+  const auto two = costs.choose(lanes, 3, false, 20.0);
+  require(two.picks[0].source == Source::Workspace && two.picks[0].depth == 2,
+          "a local first token displaced a better whole workspace chain");
+}
+
+void exploreCopies() {
+  using Costs = splash::model::RowCosts<kLanes>;
+  std::array<Costs::Options, 4> lanes{};
+  for (auto &lane : lanes)
+    for (uint32_t i = 0; i < 7; ++i) lane.workspace.append(0.8);
+  Costs costs(4);
+  costs.observe(4, false, {.rows = 4}, 4, 21.0);
+  for (uint32_t i = 1; i < Costs::kExploreCycles; ++i) {
+    const auto plan = costs.choose(lanes, 32, false);
+    require(plan.rows < 32, "test needs an overpriced full copy");
+    costs.observe(4, false, plan, 4, plan.milliseconds);
+  }
+  const auto probe = costs.choose(lanes, 32, false);
+  require(probe.rows == 32 && !probe.maxDepth && !probe.branched,
+          "a waiting copy suppressed exploration of high row counts");
+  costs.observe(4, false, probe, 20, 22.0);
+  require(costs.choose(lanes, 32, false).rows == 32 && costs.choose(lanes, 32, false, 21.0).rows == 4,
+          "copy exploration did not teach a new rate or overran a waiting prompt's time bound");
 }
 
 void residentPredictorDepths() {
@@ -1441,10 +1879,11 @@ void residentPredictorDepths() {
   // but the measured single-lane costs make three passes the best rate.
   Costs resident(1);
   std::array<Costs::Options, 1> lane{};
-  for (double p : {0.75, 0.18, 0.80}) lane[0].draft.append(p);
+  for (double p : {0.75, 0.18, 0.80}) lane[0].draftSpine.append(p);
   auto copy = lane;
   for (uint32_t j = 0; j < 7; ++j) copy[0].lookup.append(0.99);
-  require(resident.choose(copy, 8, false).picks[0].lookup, "a depth probe displaced a cold copy chain");
+  require(resident.choose(copy, 8, false).picks[0].source == Costs::Source::Local,
+          "a depth probe displaced a cold copy chain");
   require(resident.choose(lane, 8, false, 21.0).rows == 1, "a cold depth probe delayed a waiting prompt");
   constexpr std::array<double, 4> ms{0.0, 18.5, 19.3, 20.2};
   std::array<bool, 4> measured{};
@@ -1462,7 +1901,7 @@ void residentPredictorDepths() {
   // A short draft cannot update the acceptance of its untested suffix.
   // Give it a chance to recover even if the anchors have fewer samples.
   lane = {};
-  for (double p : {0.7, 0.05, 0.5}) lane[0].draft.append(p);
+  for (double p : {0.7, 0.05, 0.5}) lane[0].draftSpine.append(p);
   bool retried = false;
   for (uint32_t i = 0; i < Costs::kExploreCycles; ++i) {
     const auto pick = resident.choose(lane, 8, false);
@@ -1474,9 +1913,9 @@ void residentPredictorDepths() {
   // Three extra rows can take one pass (1+1+1), two (2+1) or three (3).
   // The most tokens always come from the deepest, but not the best rate.
   std::array<Costs::Options, 3> lanes{};
-  for (uint32_t j = 0; j < 3; ++j) lanes[0].draft.append(1.0);
-  lanes[1].draft.append(0.8);
-  lanes[2].draft.append(0.7);
+  for (uint32_t j = 0; j < 3; ++j) lanes[0].draftSpine.append(1.0);
+  lanes[1].draftSpine.append(0.8);
+  lanes[2].draftSpine.append(0.7);
   for (uint32_t cheap = 1; cheap <= 3; ++cheap) {
     Costs costs(3);
     costs.observe(3, false, {.rows = 3}, 3, 20.0);
@@ -1494,10 +1933,45 @@ void residentPredictorDepths() {
 
   Costs external(1, true);
   std::array<Costs::Options, 1> single{};
-  for (uint32_t j = 0; j < 7; ++j) single[0].draft.append(1.0);
+  for (uint32_t j = 0; j < 7; ++j) single[0].draftSpine.append(1.0);
   external.observe(1, false, {.rows = 1}, 1, 20.0);
   const auto full = external.choose(single, 8, false);
   require(full.maxDepth == 1 && full.picks[0].depth == 7, "a parallel external draft paid for sequential passes");
+}
+
+void residentPageRevisions() {
+  splash::model::NemoPageTableBinding binding{42, 7, 32768};
+  splash::model::NemoLaneSubmit item{};
+  item.requestId = 42;
+  item.pageTableRevision = 7;
+  require(binding.unchanged(item, 32768) == 32768, "unchanged decode revisited its page table");
+  require(binding.unchanged(item, 32769) == 32768, "a reserved page was mistaken for an uploaded page");
+  require(!binding.unchanged(item, 32767), "a shorter page table reused a stale prefix");
+  item.pageTableRevision = 8;
+  item.pageTableFirstChanged = 219;
+  require(binding.unchanged(item, 32768) == 219, "a changed page was skipped");
+  item.pageTableRevision = 9;
+  require(!binding.unchanged(item, 32768), "a skipped revision reused stale pages");
+  item.pageTableRevision = 7;
+  ++item.requestId;
+  require(!binding.unchanged(item, 32768), "lane reuse kept another request's pages");
+  --item.requestId;
+  binding = {};
+  require(!binding.unchanged(item, 32768), "reset preserved an uploaded page binding");
+  item.pageTableRevision = 0;
+  binding = {item.requestId, 0, 10};
+  require(!binding.unchanged(item, 10), "an unversioned submit reused pages");
+}
+
+void minPTail() {
+  splash::SamplingParameters p{.temperature = 1};
+  constexpr double tail = -25;
+  require(tail >= p.minPLogitOffset() && tail >= static_cast<float>(p.minPLogitOffset()),
+          "zero min-p dropped a finite logit");
+  p.minP = 1e-12f;
+  require(tail >= p.minPLogitOffset(), "a tiny positive min-p was clamped");
+  p.minP = 1e-8f;
+  require(tail < p.minPLogitOffset(), "positive min-p kept a sub-threshold token");
 }
 
 void proxyRings() {
@@ -1563,8 +2037,20 @@ int main() {
     pricesBetweenMeasuredWidths();
     stepResiduals();
     costLinePastEightLanes();
+    treeRows();
+    independentSpines();
+    sampledCalibration();
+    sampledSpineAndResidual();
+    dflashWidths();
+    sampledDFlashBranch();
+    residualRowPricing();
+    exactTreeWalk();
     residentRows();
+    workspaceRows();
+    exploreCopies();
     residentPredictorDepths();
+    residentPageRevisions();
+    minPTail();
     proxyRings();
   } catch (const std::exception &error) {
     std::cerr << "verify_budget_test: FAIL: " << error.what() << '\n';

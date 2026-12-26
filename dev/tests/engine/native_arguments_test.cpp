@@ -282,6 +282,21 @@ void testInt8Activations() {
           "--activations did not reach the arguments as given");
 }
 
+void testResidentWeights() {
+  using model::NemoTrunk;
+  test::TemporaryDirectory root{"splash-nano-arguments"};
+  std::filesystem::create_directory(root.path() / "target");
+  test::writeFile(root.path() / "target/params.json", "{}");
+  const auto read = [&](const char *value) {
+    std::vector<std::string> args{"serve-native", root.path().string(), "auto", "auto"};
+    if (value) args.insert(args.end(), {"--weights", value});
+    return parseCommand(args).residentTrunk;
+  };
+  require(read(nullptr) == NemoTrunk::Bf16 && read("original") == NemoTrunk::Bf16 &&
+              read("auto") == NemoTrunk::Q8 && read("q6") == NemoTrunk::Q6,
+          "Nano selected the wrong trunk encoding");
+}
+
 // --verify-rows auto, which the server never writes, is the engine's rule.
 void testVerifyRows() {
   const ModelDirectory model;
@@ -373,7 +388,8 @@ void testRefusals() {
   for (const char *value : {"on", "off", "BF16", ""})
     refuses({"auto", "auto", "--activations", value}, "--activations requires auto or bf16");
   for (const char *value : {"q8", "published", "16", "AUTO", "bf16", ""})
-    refuses({"auto", "auto", "--weights", value}, "--weights requires original or auto");
+    refuses({"auto", "auto", "--weights", value}, "--weights requires original, auto or q6");
+  refuses({"auto", "auto", "--weights", "q6"}, "--weights q6 requires a NemoChonk Nano model");
   for (const char *requests : {"0", "65", "-1", "eight", ""})
     refuses({"auto", "auto", "--max-concurrent-requests", requests},
             "--max-concurrent-requests requires an integer in [1, 64]");
@@ -498,6 +514,7 @@ int main(int argc, char **argv) {
     testServerCommandLines(argv[1]);
     testNeuralEngine();
     testInt8Activations();
+    testResidentWeights();
     testVerifyRows();
     testPleFileCacheDefault();
     testStreamedMemoryAndSpill();

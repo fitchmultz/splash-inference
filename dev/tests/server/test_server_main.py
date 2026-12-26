@@ -596,6 +596,35 @@ class ServerMainTests(unittest.TestCase):
                 manifest.write_text(json.dumps({"num_passes": passes}))
                 self.assertEqual(api._loop_passes(folder), named)
 
+    def test_q6_requires_nano_before_loading_the_model(self):
+        with contextlib.ExitStack() as stack:
+            for patch in self.main_starting(main_args(weights="q6"), mock.Mock()):
+                stack.enter_context(patch)
+            status = stack.enter_context(mock.patch.object(api, "print_status"))
+            with self.assertRaises(SystemExit):
+                api.main()
+            api.engine_runtime.MultiplexedRuntime.assert_not_called()
+            transformers.AutoTokenizer.from_pretrained.assert_not_called()
+        status.assert_any_call(
+            "Error · --weights q6 requires a NemoChonk Nano model", error=True
+        )
+
+    def test_nano_q6_reaches_the_engine_and_status(self):
+        runtime = mock.Mock()
+        runtime.capabilities = engine_ready(131072)
+        with contextlib.ExitStack() as stack:
+            for patch in self.main_starting(
+                main_args(weights="q6"), runtime, family="NemoChonk-Nano-95B-A7B"
+            ):
+                stack.enter_context(patch)
+            stack.enter_context(mock.patch("server.tekken.Tekken", **NO_THINKING_END))
+            stack.enter_context(mock.patch.object(api, "check_capabilities"))
+            stack.enter_context(mock.patch.object(api, "print_status"))
+            api.main()
+            command = api.engine_runtime.MultiplexedRuntime.call_args.args[0]
+            self.assertEqual(command[command.index("--weights") + 1], "q6")
+            self.assertEqual(api.FrontendServer.call_args.kwargs["weights"], "q6")
+
     def test_an_effort_for_every_request_needs_a_model_that_takes_one(self):
         """Before the tokenizer loads."""
         record = Path(self.enterContext(tempfile.TemporaryDirectory())) / "s.json"

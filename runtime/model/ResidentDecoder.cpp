@@ -2,7 +2,6 @@
 
 #include "AwakeClock.hpp"
 #include "metal/abi/LatentExperts.h"
-#include "metal/abi/SparseSelect.h"
 
 #include <algorithm>
 #include <array>
@@ -17,7 +16,7 @@ constexpr uint32_t kRows = 4096;
 constexpr uint32_t kStreamedRows = 4096;
 constexpr uint32_t kEnd = 2, kTools = 5, kCall = 9, kArgs = 32, kThink = 34, kEndThink = 35;
 constexpr uint32_t kText = NemoChonk::firstTextToken;
-constexpr uint32_t kLookupMatch = 6;
+constexpr uint32_t kLookupMatch = SwarmLookup::kKey;
 using DecodeCosts = RowCosts<NemoChonk::maximumLanes>;
 static_assert(DecodeCosts::kBlockRows == 1 + NemoChonk::maxExternalProposals);
 static_assert(DecodeCosts::kDepths == 1 + NemoChonk::predictionDepth);
@@ -154,6 +153,35 @@ public:
 
 } // namespace
 
+bool NemoProposalDist::acceptOrResidual(std::vector<Entry> &target, double uniform) const {
+  auto q = [&](uint32_t id) -> double {
+    for (size_t i = 0; i < candidates.size(); ++i)
+      if (candidates[i] == id) return probs[i];
+    return 0.0;
+  };
+  const double proposal = q(token);
+  for (const auto &e : target)
+    if (e.id == token && proposal > 0 && uniform * proposal < e.prob) return true;
+
+  // Compact in place. The target may include tokens outside the rescore;
+  // every rescored token contributes to q, even if its row was pruned.
+  size_t kept = 0;
+  double mass = 0;
+  for (const auto &e : target) {
+    const double diff = e.prob - q(e.id);
+    if (diff > 0) {
+      mass += diff;
+      target[kept++] = {e.id, diff};
+    }
+  }
+  if (kept) {
+    target.resize(kept);
+    const double inverse = 1.0 / mass;
+    for (auto &e : target) e.prob *= inverse;
+  }
+  return false;
+}
+
 struct ResidentDecoder::Sequence final {
   explicit Sequence(const ModelRequest &request)
       : sampling(request.sampling), random(sampling.seed), constrained(request.constraint == ConstraintMode::TokenMask),
@@ -169,10 +197,8 @@ struct ResidentDecoder::Sequence final {
   bool constrained, ignoreEos, tools, thinking;
   std::optional<ThinkingBudget> budget;
   uint32_t prefill = 0, limit = 0, generated = 0;
-  DraftAcceptance<NemoChonk::predictionDepth> mtp;
-  double dflashAccNum = 3.5;
-  double dflashAccDen = 5.0;
-  uint32_t draftCooldown = 0;
+  MtpBudget::Forecast mtp;
+  DFlashBudget dflash;
   LookupIndex lookup;
   std::vector<uint32_t> mask, scoreTokens;
   std::unordered_map<uint32_t, uint32_t> counts;
@@ -213,40 +239,10 @@ struct ResidentDecoder::Sequence final {
     return !hasPenalties();
   }
 
-  // Past the sparse key limit, each target step also pays for selection.
-  bool longContext() const { return prefill + generated > SPARSE_KEYS; }
-
-  uint32_t externalProposals(uint32_t activeLanes, bool streamedExperts) {
-    if (limit <= generated || !predicts(2u) || activeLanes >= 4) return 0;
-    uint32_t maxCap = activeLanes == 1 ? NemoChonk::maxExternalProposals : (activeLanes == 2 ? 3u : 1u);
-    maxCap = std::min(maxCap, limit - generated);
-    if (thinking && budget) maxCap = std::min(maxCap, budget->tokens - generated - 2);
-    if (!maxCap) return 0;
-    if (draftCooldown > 0) {
-      --draftCooldown;
-      if (draftCooldown > 0) return 0;
-      // Probe after cooldown so drafting recovers when output becomes predictable.
-      dflashAccNum = std::max(dflashAccNum, 0.48 * dflashAccDen);
-      return std::min<uint32_t>(2u, maxCap);
-    }
-    const double p = std::clamp(dflashAccNum / std::max(dflashAccDen, 1e-6), 0.05, 0.95);
-    const double singleMs = activeLanes == 1 ? (longContext() ? 18.0 : 14.0) : (activeLanes == 2 ? 21.5 : 29.5);
-    const double baseMs = singleMs + (streamedExperts ? 4.3 : 3.8);
-    const double rowMs = activeLanes == 1 ? (streamedExperts ? 3.8 : 2.4) : (activeLanes == 2 ? 4.0 : 4.8);
-    uint32_t bestK = longContext() ? 1u : 0u;
-    double bestRate = longContext() ? 0.0 : (1.0 / singleMs);
-    double expected = 1.0, pPow = 1.0;
-    for (uint32_t k = 1; k <= maxCap; ++k) {
-      pPow *= p;
-      expected += pPow;
-      const double rate = expected / (baseMs + rowMs * k);
-      if (rate > bestRate) {
-        bestRate = rate;
-        bestK = k;
-      }
-    }
-    if (!bestK) draftCooldown = 6u;
-    return bestK;
+  uint32_t externalProposals(uint32_t activeLanes, uint32_t room) const {
+    if (!predicts(2u)) return 0;
+    if (thinking && budget) room = std::min(room, budget->tokens - generated - 2);
+    return std::min(room, DFlashBudget::cap(activeLanes));
   }
 
   bool usesGpuVerifyArgmax(uint32_t lookahead = NemoChonk::predictionDepth + 1) const {
@@ -255,6 +251,12 @@ struct ResidentDecoder::Sequence final {
 
   bool usesGpuLogitFilter(uint32_t lookahead = NemoChonk::predictionDepth + 1) const {
     return sampling.temperature > 0.0f && !constrained && !hasPenalties() && !budgetNear(lookahead);
+  }
+
+  // Candidate filtering may over-include at the boundary; the normalized
+  // target below checks the exact weight. Zero min-p keeps the full vocab.
+  float cutoffOffset() const {
+    return std::nextafter(static_cast<float>(sampling.minPLogitOffset()), -INFINITY);
   }
 
   void accept(uint32_t token, ModelStepResult &result) {
@@ -271,10 +273,7 @@ struct ResidentDecoder::Sequence final {
     ++generated;
   }
 
-  struct DistEntry {
-    uint32_t id;
-    double prob;
-  };
+  using DistEntry = NemoProposalDist::Entry;
 
   bool tokenAllowed(uint32_t id) const {
     if (id < kText && !(id == kEnd && !ignoreEos) && !(id == kEndThink && thinking) &&
@@ -297,72 +296,25 @@ struct ResidentDecoder::Sequence final {
 
   // Build normalized sparse target distribution after temperature, topK, minP, topP.
   std::vector<DistEntry> targetDistribution(std::span<const float> logits) const {
-    const auto &p = sampling;
     double bestScore = -INFINITY;
-    uint32_t bestId = 0;
     for (uint32_t id = 0; id < logits.size(); ++id) {
       if (!tokenAllowed(id)) continue;
-      const double score = adjustedScore(id, logits[id]);
-      if (score > bestScore) {
-        bestScore = score;
-        bestId = id;
-      }
+      bestScore = std::max(bestScore, adjustedScore(id, logits[id]));
     }
     if (!std::isfinite(bestScore)) return {};
-    const double cutoff = bestScore + p.temperature * std::log(std::max<double>(p.minP, 1e-8));
+    const double cutoff = bestScore + cutoffOffset();
     std::vector<DistEntry> candidates;
-    candidates.reserve(256);
+    candidates.reserve(sampling.minP ? 256 : logits.size());
     for (uint32_t id = 0; id < logits.size(); ++id) {
       if (!tokenAllowed(id)) continue;
       const double score = adjustedScore(id, logits[id]);
       if (score >= cutoff) candidates.push_back({id, score});
     }
-    if (candidates.empty()) candidates.push_back({bestId, bestScore});
-    auto higher = [](DistEntry a, DistEntry b) { return a.prob == b.prob ? a.id < b.id : a.prob > b.prob; };
-    if (p.topK && p.topK < candidates.size()) {
-      std::partial_sort(candidates.begin(), candidates.begin() + p.topK, candidates.end(), higher);
-      candidates.resize(p.topK);
-    } else {
-      std::sort(candidates.begin(), candidates.end(), higher);
-    }
-    double total = 0;
-    std::vector<DistEntry> dist;
-    dist.reserve(candidates.size());
-    for (const auto &c : candidates) {
-      const double weight = std::exp((c.prob - bestScore) / p.temperature);
-      if (weight >= p.minP) {
-        total += weight;
-        dist.push_back({c.id, weight});
-      }
-    }
-    if (dist.empty()) return {{bestId, 1.0}};
-    double kept = 0;
-    size_t keepCount = 0;
-    const double topCutoff = total * p.topP;
-    for (size_t i = 0; i < dist.size(); ++i) {
-      kept += dist[i].prob;
-      keepCount = i + 1;
-      if (kept >= topCutoff) break;
-    }
-    dist.resize(keepCount);
-    const double inv = 1.0 / kept;
-    for (auto &e : dist) e.prob *= inv;
-    return dist;
+    return normalize(std::move(candidates), bestScore);
   }
 
-  // Fast target distribution using GPU-filtered candidates (falls back to full
-  // CPU scan if the candidate buffer overflowed).
-  std::vector<DistEntry> targetDistributionFast(const std::optional<NemoFilteredLogits> &filtered,
-                                                std::span<const float> fallbackLogits) const {
-    if (!filtered || filtered->overflow) return targetDistribution(fallbackLogits);
-    if (filtered->nonfinite) throw std::runtime_error("nonfinite target logits");
-    const double bestScore = filtered->maxVal;
-    if (!std::isfinite(bestScore)) return {};
+  std::vector<DistEntry> normalize(std::vector<DistEntry> candidates, double bestScore) const {
     const auto &p = sampling;
-    std::vector<DistEntry> candidates;
-    candidates.reserve(filtered->candidates.size());
-    for (const auto &c : filtered->candidates) candidates.push_back({c.id, double(c.score)});
-    if (candidates.empty()) return targetDistribution(fallbackLogits);
     auto higher = [](DistEntry a, DistEntry b) { return a.prob == b.prob ? a.id < b.id : a.prob > b.prob; };
     if (p.topK && p.topK < candidates.size()) {
       std::partial_sort(candidates.begin(), candidates.begin() + p.topK, candidates.end(), higher);
@@ -393,6 +345,21 @@ struct ResidentDecoder::Sequence final {
     const double inv = 1.0 / kept;
     for (auto &e : dist) e.prob *= inv;
     return dist;
+  }
+
+  // Fast target distribution using GPU-filtered candidates (falls back to full
+  // CPU scan if the candidate buffer overflowed).
+  std::vector<DistEntry> targetDistributionFast(const std::optional<NemoFilteredLogits> &filtered,
+                                                std::span<const float> fallbackLogits) const {
+    if (!filtered || filtered->overflow) return targetDistribution(fallbackLogits);
+    if (filtered->nonfinite) throw std::runtime_error("nonfinite target logits");
+    const double bestScore = filtered->maxVal;
+    if (!std::isfinite(bestScore)) return {};
+    std::vector<DistEntry> candidates;
+    candidates.reserve(filtered->candidates.size());
+    for (const auto &c : filtered->candidates) candidates.push_back({c.id, double(c.score)});
+    if (candidates.empty()) return targetDistribution(fallbackLogits);
+    return normalize(std::move(candidates), bestScore);
   }
 
   std::optional<uint32_t> sampleFast(const std::optional<NemoFilteredLogits> &filtered,
@@ -445,70 +412,16 @@ struct ResidentDecoder::Sequence final {
   VerifySampledResult verifySparseSampled(std::span<const float> targetLogits,
                                           const std::optional<NemoFilteredLogits> &targetFiltered,
                                           const NemoProposalDist &draft) {
-    const auto pDist = targetFiltered ? targetDistributionFast(targetFiltered, targetLogits)
-                                      : targetDistribution(targetLogits);
-    if (pDist.empty()) return {false, std::nullopt};
-    auto qProb = [&](uint32_t id) -> double {
-      for (size_t i = 0; i < draft.candidates.size(); ++i)
-        if (draft.candidates[i] == id) return std::max<double>(0.0, draft.probs[i]);
-      return 0.0;
-    };
-    double pProp = 0.0;
-    for (const auto &e : pDist) {
-      if (e.id == draft.token) {
-        pProp = e.prob;
-        break;
-      }
-    }
-    const double qProp = qProb(draft.token);
-    const double u = std::generate_canonical<double, 53>(random);
-    if (qProp > 0.0 && u * qProp <= pProp) return {true, draft.token};
-    std::vector<DistEntry> residual;
-    residual.reserve(pDist.size());
-    double rTotal = 0.0;
-    for (const auto &e : pDist) {
-      const double diff = e.prob - qProb(e.id);
-      if (diff > 0.0) {
-        rTotal += diff;
-        residual.push_back({e.id, diff});
-      }
-    }
-    if (rTotal > 0.0) {
-      const double inv = 1.0 / rTotal;
-      for (auto &e : residual) e.prob *= inv;
-      return {false, drawFrom(residual)};
-    }
-    return {false, drawFrom(pDist)};
+    auto target = targetDistributionFast(targetFiltered, targetLogits);
+    if (target.empty()) return {false, std::nullopt};
+    if (draft.acceptOrResidual(target, std::generate_canonical<double, 53>(random))) return {true, draft.token};
+    return {false, drawFrom(target)};
   }
 
   VerifySampledResult verifyLookupSampled(std::span<const float> targetLogits, uint32_t proposal,
-                                   const std::optional<NemoFilteredLogits> &targetFiltered) {
-    const auto pDist = targetFiltered ? targetDistributionFast(targetFiltered, targetLogits)
-                                      : targetDistribution(targetLogits);
-    if (pDist.empty()) return {false, std::nullopt};
-    double pProp = 0.0;
-    for (const auto &e : pDist) {
-      if (e.id == proposal) {
-        pProp = e.prob;
-        break;
-      }
-    }
-    const double u = std::generate_canonical<double, 53>(random);
-    if (u <= pProp) return {true, proposal};
-    std::vector<DistEntry> residual;
-    residual.reserve(pDist.size());
-    double rTotal = 0.0;
-    for (const auto &e : pDist) {
-      if (e.id == proposal) continue;
-      rTotal += e.prob;
-      residual.push_back(e);
-    }
-    if (rTotal > 0.0) {
-      const double inv = 1.0 / rTotal;
-      for (auto &e : residual) e.prob *= inv;
-      return {false, drawFrom(residual)};
-    }
-    return {false, drawFrom(pDist)};
+                                          const std::optional<NemoFilteredLogits> &targetFiltered) {
+    constexpr float certain = 1.0F;
+    return verifySparseSampled(targetLogits, targetFiltered, {proposal, {&proposal, 1}, {&certain, 1}});
   }
 };
 
@@ -518,7 +431,7 @@ uint64_t ResidentDecoder::requiredBytes(uint32_t context, uint32_t lanes, NemoLa
 }
 
 ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
-                                 uint32_t imagePatches, uint32_t lanes, bool quantizeTrunk,
+                                 uint32_t imagePatches, uint32_t lanes, NemoTrunk trunk,
                                  NemoExpertStreaming expertStreaming,
                                  std::optional<std::filesystem::path> draftDirectory,
                                  metal::AllocationAdmission admit, bool int8Activations)
@@ -529,9 +442,10 @@ ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesy
       liveStates_(std::make_shared<std::atomic<uint32_t>>(0)),
       admit_(std::move(admit)),
       model_(backend, directory, context, prefillChunkRows(context, expertStreaming.memoryBytes != 0), imagePatches,
-             lanes, quantizeTrunk, expertStreaming, std::move(draftDirectory),
+             lanes, trunk, expertStreaming, std::move(draftDirectory),
              prefillGroupChunks(context, expertStreaming.memoryBytes != 0), int8Activations),
-      rowCosts_(lanes, model_.hasExternalDraft()), laneOwner_(lanes) {
+      rowCosts_(lanes, model_.hasExternalDraft()),
+      dflashTree_(model_.hasExternalDraft() && NemoChonk::dflashTreesEnabled()), laneOwner_(lanes) {
   telemetry_.visionArenaBytes = model_.visionArenaBytes();
 }
 
@@ -557,6 +471,7 @@ metal::AllocationResult ResidentDecoder::allocateExtent(uint32_t extent, kv::Pag
 void ResidentDecoder::releaseExtent(uint32_t extent) {
   if (extent || !allocated_) throw std::logic_error("invalid target extent");
   model_.releaseKvHistory();
+  workspace_.clear();
   allocated_ = false;
 }
 
@@ -589,6 +504,7 @@ void ResidentDecoder::suspend(uint64_t id) {
   if (it == sequences_.end() || !it->second->lane || laneOwner_[*it->second->lane] != id)
     throw std::logic_error("unknown resident sequence");
   const uint32_t lane = *it->second->lane;
+  workspace_.close(lane);
   model_.dropImages(lane);
   laneOwner_[lane].reset();
   it->second->lane.reset();
@@ -603,15 +519,14 @@ StateAdmission ResidentDecoder::resume(const ModelRequest &request) {
   sequence.prefill = static_cast<uint32_t>(request.prompt.size());
   sequence.limit = request.maxNewTokens;
   sequence.pendingToken.reset();
-  sequence.draftCooldown = 0;
-  sequence.dflashAccNum = 3.5;
-  sequence.dflashAccDen = 5.0;
+  sequence.dflash = {};
   sequence.lookup = LookupIndex();
   sequence.lookup.append(request.prompt);
   // Always keep predictor KV and prevReadout current when a predictor is
   // loaded so cached prefixes can be restored regardless of decoding mode.
   model_.reset(model_.hasPredictor(), lane);
   model_.prepareImages(request, lane);
+  workspace_.reset(lane, request);
   laneOwner_[lane] = request.id;
   sequence.lane = lane;
   return {.lane = lane};
@@ -619,11 +534,7 @@ StateAdmission ResidentDecoder::resume(const ModelRequest &request) {
 
 void ResidentDecoder::end(uint64_t id) {
   if (auto it = sequences_.find(id); it != sequences_.end()) {
-    if (it->second->lane) {
-      const uint32_t lane = *it->second->lane;
-      model_.dropImages(lane);
-      laneOwner_[lane].reset();
-    }
+    if (it->second->lane) suspend(id);
     sequences_.erase(it);
   }
 }
@@ -695,6 +606,8 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
       uint32_t lane;
       std::vector<uint32_t> tokens;
       std::vector<uint32_t> pages;
+      uint64_t pageTableRevision;
+      uint32_t pageTableFirstChanged;
       bool last;
       std::shared_ptr<NemoStateSlot> captureSlot;
     };
@@ -741,7 +654,8 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
                 std::vector<NemoChonk::LaneSubmit> batch;
                 batch.reserve(sharedLanes->size());
                 for (const auto &entry : *sharedLanes) {
-                  batch.push_back({entry.lane, entry.tokens, entry.last, entry.pages, 0u, {}});
+                  batch.push_back({entry.lane, entry.tokens, entry.last, entry.pages, 0u, {}, 0u, entry.requestId,
+                                   entry.pageTableRevision, entry.pageTableFirstChanged});
                 }
                 return model_.submitBatch(batch, std::move(stageCompletion), NemoChonk::Phase::Prefill);
               },
@@ -784,7 +698,8 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
         const uint32_t lane = *sequences_.at(item.requestId)->lane;
         const auto slice = item.inputTokens.subspan(cursor[i], targetOff - cursor[i]);
         subLanes.push_back({i, item.requestId, lane, std::vector<uint32_t>(slice.begin(), slice.end()),
-                            std::vector<uint32_t>(item.pageTable.begin(), item.pageTable.end()), false, res->slot});
+                            std::vector<uint32_t>(item.pageTable.begin(), item.pageTable.end()), item.pageTableRevision,
+                            item.pageTableFirstChanged, false, res->slot});
         cursor[i] = targetOff;
         ++capIdx[i];
       }
@@ -811,8 +726,8 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
       }
       const auto slice = item.inputTokens.subspan(cursor[i], remaining);
       finalLanes.push_back({i, item.requestId, lane, std::vector<uint32_t>(slice.begin(), slice.end()),
-                            std::vector<uint32_t>(item.pageTable.begin(), item.pageTable.end()), last,
-                            std::move(endSlot)});
+                            std::vector<uint32_t>(item.pageTable.begin(), item.pageTable.end()), item.pageTableRevision,
+                            item.pageTableFirstChanged, last, std::move(endSlot)});
       if (last && s.scoreTokens.empty() && s.constrained && s.mask.empty())
         step->results[i].nextDecodeStage = DecodeStage::ApplyInitialMask;
     }
@@ -836,7 +751,9 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     bool gpuFilter;
     bool sampled;
     uint32_t matchLength;
+    bool workspace;
     bool isDFlash;
+    MtpTree tree;
   };
   std::vector<ContinuingLane> continuing;
   continuing.reserve(items.size());
@@ -872,6 +789,8 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
   const bool externalDraft = model_.hasExternalDraft();
   bool constrained = false;
   std::array<DecodeCosts::Options, maximumLanes> options{};
+  std::array<SwarmLookup::Match, maximumLanes> matches{};
+  std::array<MtpTree, maximumLanes> trees{};
   std::array<std::array<uint32_t, DecodeCosts::kBlockRows>, maximumLanes> lookupTokens;
   for (uint32_t i = 0; i < activeLanes; ++i) {
     const auto &c = continuing[i];
@@ -883,23 +802,37 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
         static_cast<uint32_t>(item.pageTable.size()) * kv::kPageTokens, model_.context());
     if (pageCap <= usedNow + 1 || s.limit <= s.generated) continue;
     const uint32_t room = std::min(pageCap - usedNow - 1, s.limit - s.generated);
-    auto &draft = options[i].draft;
     if (externalDraft) {
-      const uint32_t cap = std::min(room, s.externalProposals(activeLanes, model_.streamsExperts()));
-      for (uint32_t j = 0; j < cap; ++j) draft.append(s.dflashAccNum / s.dflashAccDen);
+      const uint32_t cap = s.externalProposals(activeLanes, room);
+      for (uint32_t j = 0; j < cap; ++j) options[i].draftSpine.append(s.dflash.primary(j));
+      if (dflashTree_ && cap > 1) {
+        trees[i] = s.dflash.tree(cap);
+        options[i].offerBranches(trees[i]);
+      }
     } else if (model_.hasPredictor() && s.predicts()) {
       const uint32_t cap = std::min(room, NemoChonk::predictionDepth);
-      for (uint32_t j = 0; j < cap; ++j) draft.append(s.mtp.conditional(j));
+      trees[i] = mtpBudget_.plan(s.mtp, s.sampling.temperature > 0, cap);
+      options[i].offer(trees[i]);
     }
-    const uint32_t length = s.lookup.match().length;
-    if (length < kLookupMatch || !s.predicts(DecodeCosts::kBlockRows) || s.hasPenalties()) continue;
-    auto &lookup = options[i].lookup;
-    lookupTokens[i][0] = step->results[c.itemIndex].outputTokens.front();
-    for (const auto token : s.lookup.proposals(std::min(room, NemoChonk::maxExternalProposals))) {
-      if (token == kEnd || s.stopsThinking(token) || !s.tokenAllowed(token)) break;
-      lookupTokens[i][1 + lookup.count] = token;
-      lookup.append(lookupAcceptance_.rate(s.sampling.temperature > 0, length, lookup.count, LookupAgreement::Unknown));
-    }
+    if (!s.predicts(DecodeCosts::kBlockRows) || s.hasPenalties()) continue;
+    const uint32_t cap = std::min(room, NemoChonk::maxExternalProposals);
+    const auto price = [&](DecodeCosts::Chain &chain, const LookupAcceptance &acceptance, uint32_t length,
+                           std::span<const uint32_t> tokens) {
+      if (length < kLookupMatch) return;
+      for (const uint32_t token : tokens) {
+        if (token == kEnd || s.stopsThinking(token) || !s.tokenAllowed(token)) break;
+        chain.append(acceptance.rate(s.sampling.temperature > 0, length, chain.count, LookupAgreement::Unknown));
+      }
+    };
+    const auto local = s.lookup.proposals(cap);
+    price(options[i].lookup, lookupAcceptance_, s.lookup.match().length, local);
+    auto &match = matches[i];
+    match = workspace_.lookup(c.lane, s.lookup.tokens(), item.lookupPage, [this](uint32_t lane) {
+      return sequences_.at(*laneOwner_[lane])->lookup.tokens();
+    });
+    const auto shared = match.proposals().first(std::min(cap, match.count));
+    if (!options[i].lookup.count || !std::ranges::equal(local, shared))
+      price(options[i].workspace, workspaceAcceptance_, match.length, shared);
   }
   const auto choice = rowCosts_.choose({options.data(), activeLanes}, commandRows_, constrained,
                                        plan.cycleBoundMilliseconds);
@@ -911,30 +844,46 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     const auto &c = continuing[i];
     const auto &item = items[c.itemIndex];
     auto &s = *sequences_.at(c.requestId);
-    const auto [totalProps, lookup] = choice.picks[i];
+    const auto [totalProps, source] = choice.picks[i];
+    const bool workspace = source == DecodeCosts::Source::Workspace;
+    const bool lookup = workspace || source == DecodeCosts::Source::Local;
     const uint32_t count = lookup ? 0u : totalProps;
     const uint32_t extCount = lookup ? totalProps : 0u;
     std::span<const uint32_t> submitTokens = step->results[c.itemIndex].outputTokens;
-    if (lookup) submitTokens = std::span(lookupTokens[i]).first(1u + extCount);
-    const uint32_t lookahead = totalProps + 1;
+    if (lookup) {
+      const auto copy = workspace ? matches[i].proposals() : s.lookup.proposals(extCount);
+      lookupTokens[i][0] = submitTokens.front();
+      std::copy_n(copy.begin(), extCount, lookupTokens[i].begin() + 1);
+      submitTokens = std::span(lookupTokens[i]).first(1u + extCount);
+    }
+    NemoChonk::DraftOptions draftOptions{};
+    if (count && (!externalDraft || source == DecodeCosts::Source::Tree)) {
+      // Keep the compact walk for sampling. All-primary ranks use contiguous KV and scans.
+      draftOptions.tree = source == DecodeCosts::Source::Tree ? trees[i] : trees[i].spine(count);
+      draftOptions.tree.count = count + 1;
+    }
+    const auto &tree = draftOptions.tree;
+    const uint32_t lookahead = (tree.count ? tree.passes() : totalProps) + 1;
     const bool gpuArgmax = s.usesGpuVerifyArgmax(lookahead);
     const bool gpuFilter = s.usesGpuLogitFilter(lookahead);
-    NemoChonk::DraftOptions draftOptions{};
     const bool sampled = totalProps > 0 && s.sampling.temperature > 0.0;
     if (gpuArgmax || gpuFilter || sampled) draftOptions.allowMask = s.allowMask();
     if (gpuFilter || sampled) draftOptions.invTemperature = static_cast<float>(1.0 / s.sampling.temperature);
     if (gpuFilter) {
-      draftOptions.filterCutoffOffset =
-          static_cast<float>(s.sampling.temperature * std::log(std::max<double>(s.sampling.minP, 1e-8)));
-      draftOptions.gpuFilterLogits = true;
+      draftOptions.filterCutoffOffset = s.cutoffOffset();
+      // With no cutoff the whole vocabulary would overflow the GPU candidate
+      // list. Sample directly from the verify logits, without copying them.
+      draftOptions.gpuFilterLogits = s.sampling.minP > 0;
     }
     if (sampled && !lookup) {
       draftOptions.seed = s.random();
       draftOptions.minP = s.sampling.minP;
     }
-    batch.push_back({c.lane, submitTokens, true, item.pageTable, count, draftOptions, extCount});
-    active.push_back({c.itemIndex, c.requestId, c.lane, totalProps, gpuArgmax, gpuFilter, sampled,
-                      lookup ? s.lookup.match().length : 0u, externalDraft && count > 0});
+    batch.push_back({c.lane, submitTokens, true, item.pageTable, count, draftOptions, extCount, item.requestId,
+                     item.pageTableRevision, item.pageTableFirstChanged});
+    const uint32_t matchLength = workspace ? matches[i].length : lookup ? s.lookup.match().length : 0u;
+    active.push_back({c.itemIndex, c.requestId, c.lane, totalProps, gpuArgmax, gpuFilter, sampled, matchLength,
+                      workspace, externalDraft && count > 0, tree});
   }
   if (!batch.empty()) {
     step->command = model_.submitBatch(batch, std::move(completion), NemoChonk::Phase::Decode);
@@ -965,6 +914,51 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
         }
         const uint32_t verifyLimit = e.isDFlash ? model_.dflashProposalCount(e.lane) : e.count;
         r.draftedTokens = verifyLimit;
+        if (e.tree.count) {
+          auto draw = [&](uint32_t row) -> std::optional<uint32_t> {
+            if (s.generated == s.limit) return {};
+            const uint32_t depth = e.tree.rows[row].depth;
+            const uint32_t primary = e.tree.child(row, 0);
+            const bool hasPrimary = primary < e.tree.count;
+            const auto dist = hasPrimary && (!e.isDFlash || e.sampled)
+                                  ? model_.proposalDist(e.isDFlash ? primary - 1 : depth, e.lane)
+                                  : NemoProposalDist{};
+            std::optional<uint32_t> next;
+            if (e.sampled && hasPrimary)
+              next = s.verifySparseSampled(model_.verifiedLogits(row, e.lane), model_.verifiedFiltered(row, e.lane),
+                                           dist).token;
+            else if (e.gpuArgmax) next = model_.verifiedArgmax(row, e.lane);
+            else if (e.gpuFilter)
+              next = s.sampleFast(model_.verifiedFiltered(row, e.lane), model_.verifiedLogits(row, e.lane));
+            else next = s.sample(model_.verifiedLogits(row, e.lane));
+            if (!next || *next == UINT32_MAX) {
+              r.failure = "no finite verification token";
+              return {};
+            }
+            if (hasPrimary && e.isDFlash) {
+              const uint32_t sibling = e.tree.child(row, 1);
+              std::optional<bool> siblingHit;
+              if (sibling < e.tree.count) siblingHit = *next == model_.proposal(sibling - 1, e.lane);
+              s.dflash.observe(depth, *next == model_.proposal(primary - 1, e.lane), siblingHit);
+            } else if (hasPrimary) {
+              mtpBudget_.observe(s.mtp, e.sampled, e.tree, row, *next, dist.candidates, dist.probs);
+            }
+            return next;
+          };
+          auto proposal = [&](uint32_t row) { return model_.proposal(row - 1, e.lane); };
+          const auto walk = e.tree.walk(draw, proposal, [&](uint32_t next) {
+            if (next == kEnd || s.stopsThinking(next)) return false;
+            s.accept(next, r);
+            ++r.acceptedDraftTokens;
+            return true;
+          });
+          if (walk.bonus == kEnd) r.finished = true;
+          else s.pendingToken = walk.bonus;
+          model_.commit(walk.terminal, e.lane, false);
+          tokens += r.acceptedDraftTokens;
+          failed |= !r.failure.empty();
+          continue;
+        }
         bool copyBonusLogits = true;
         if (e.gpuArgmax) {
           copyBonusLogits = false;
@@ -1053,12 +1047,10 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
           if (e.matchLength) {
             std::array<LookupAgreement, NemoChonk::maxExternalProposals> agreement;
             agreement.fill(LookupAgreement::Unknown);
-            lookupAcceptance_.observe(e.sampled, e.matchLength, std::span(agreement).first(verifyLimit), kept);
+            auto &acceptance = e.workspace ? workspaceAcceptance_ : lookupAcceptance_;
+            acceptance.observe(e.sampled, e.matchLength, std::span(agreement).first(verifyLimit), kept);
           } else if (e.isDFlash && verifyLimit) {
-            s.dflashAccNum = 0.85 * s.dflashAccNum + kept;
-            s.dflashAccDen = 0.85 * s.dflashAccDen + std::min(verifyLimit, kept + 1);
-          } else if (!e.isDFlash) {
-            s.mtp.observe(verifyLimit, kept);
+            for (uint32_t j = 0; j < verifyLimit && j <= kept; ++j) s.dflash.observe(j, j < kept);
           }
         }
         model_.commit(r.acceptedDraftTokens, e.lane, copyBonusLogits);

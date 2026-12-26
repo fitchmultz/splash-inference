@@ -29,6 +29,7 @@ DEFAULT_CACHE_HISTORY_SPACING = 8192
 MIN_CACHE_HISTORY_SPACING = 4096
 DEFAULT_MAX_REQUEST_BYTES = 128 * 1024 * 1024
 DEFAULT_QUEUE_SIZE = 32
+DEFAULT_WEIGHTS = "original"
 # Both must equal the engine's own values.
 DEFAULT_CONCURRENT_REQUESTS = 4
 MAX_CONCURRENT_REQUESTS = 64
@@ -647,14 +648,15 @@ SERVE_OPTIONS = (
         "--weights",
         "memory",
         dict(
-            choices=("original", "auto"),
-            default="original",
+            choices=("original", "auto", "q6"),
+            default=DEFAULT_WEIGHTS,
             help="how a model's weights load (default: original): original loads "
             "every weight as the model's files store it; auto loads the BF16 "
             "and F16 projections, experts and output head in the form the "
             "engine picks, Q8_0 at about half their memory and of the bytes "
             "a token reads, as Splash 1.7.3 loaded a checkpoint's; experts "
-            "MXFP8 holds exactly load as MXFP8 under either",
+            "MXFP8 holds exactly load as MXFP8 under either; q6 loads NemoChonk "
+            "Nano's target trunk in six bits with BF16 sparse index projections",
         ),
         engine=EngineArgument("--weights"),
     ),
@@ -1176,7 +1178,7 @@ def check_serve_arguments(parser, args):
         )
 
 
-# The resident target loads the published weights and keeps all KV in memory.
+# The resident target keeps all KV in memory.
 # None means the option has no effect on this layout.
 RESIDENT_OPTIONS: dict[str, int | str | None] = {
     "--max-cache-disk": 0,

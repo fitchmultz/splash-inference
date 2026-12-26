@@ -4,6 +4,7 @@
 #include "model/Model.hpp"
 #include "model/NemoChonk.hpp"
 #include "model/RowCosts.hpp"
+#include "model/SwarmLookup.hpp"
 #include "model/WeightMemory.hpp"
 
 #include <unordered_map>
@@ -35,7 +36,7 @@ public:
   static uint64_t requiredBytes(uint32_t context, uint32_t lanes = 1, NemoLayout layout = {},
                                 uint64_t expertMemoryBytes = 0, bool externalDraft = false, uint32_t imagePatches = 0);
   ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
-                  uint32_t imagePatches, uint32_t lanes = 1, bool quantizeTrunk = false,
+                  uint32_t imagePatches, uint32_t lanes = 1, NemoTrunk trunk = NemoTrunk::Bf16,
                   NemoExpertStreaming expertStreaming = {},
                   std::optional<std::filesystem::path> draftDirectory = std::nullopt,
                   metal::AllocationAdmission admit = metal::admittedWithin, bool int8Activations = false);
@@ -45,6 +46,10 @@ public:
   void suspend(uint64_t id) override;
   [[nodiscard]] StateAdmission resume(const ModelRequest &request) override;
   void end(uint64_t id) override;
+  void publishLookup(uint32_t lane, std::span<const uint32_t> committed, std::span<const uint64_t> blocks,
+                     std::span<const ImageSpan> images) override {
+    workspace_.publish(lane, committed, blocks, images);
+  }
   std::unique_ptr<StateRestore> beginRestore(uint64_t id, uint32_t boundary,
                                             std::shared_ptr<const CompositeState> state, bool restoreDraft,
                                             std::function<void()> completion) override;
@@ -85,7 +90,10 @@ private:
   metal::AllocationAdmission admit_;
   NemoChonk model_;
   RowCosts<maximumLanes> rowCosts_;
-  LookupAcceptance lookupAcceptance_;
+  bool dflashTree_ = false;
+  MtpBudget mtpBudget_;
+  SwarmLookup workspace_;
+  LookupAcceptance lookupAcceptance_, workspaceAcceptance_{LookupAcceptance::Source::Workspace};
   std::vector<std::optional<uint64_t>> laneOwner_;
   std::unordered_map<uint64_t, std::unique_ptr<Sequence>> sequences_;
 };

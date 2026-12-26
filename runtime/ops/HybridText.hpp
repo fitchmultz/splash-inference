@@ -9,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <span>
+#include <utility>
 
 namespace splash::ops {
 
@@ -17,17 +18,35 @@ struct AttentionLane final {
   uint32_t rows = 0;
   uint32_t position = 0;
   metal::MetalBuffer pages;
+  std::span<const TreeRow> tree{};
+  uint32_t scratchOffset = 0;
+
+  [[nodiscard]] uint32_t logicalPosition(uint32_t row) const {
+    return position + (tree.empty() ? row : tree[row].depth);
+  }
 };
 
 struct TextMatrix final {
+  enum class Encoding : uint8_t { Bf16, Q8, Q6 };
+
+  TextMatrix() = default;
+  TextMatrix(metal::MetalBuffer values, uint32_t outputs, uint32_t inputs)
+      : values(std::move(values)), outputs(outputs), inputs(inputs) {}
+  TextMatrix(metal::MetalBuffer values, uint32_t outputs, uint32_t inputs, metal::MetalBuffer scales,
+             bool fp16Scales = false, Encoding encoding = Encoding::Q8)
+      : values(std::move(values)), outputs(outputs), inputs(inputs), scales(std::move(scales)),
+        fp16Scales(fp16Scales), encoding(encoding) {}
+
   metal::MetalBuffer values;
-  uint32_t outputs, inputs;
-  // Optional symmetric block-32 Q8_0 scales [outputs, inputs/32]; when
-  // set, `values` stores int8 codes [outputs, inputs] instead of BF16 weights.
-  // Scales are BF16 by default, or native GGML FP16 when `fp16Scales` is set.
+  uint32_t outputs = 0, inputs = 0;
+  // Block-32 scales. Q8 supports BF16 and FP16; Q6 always uses FP16
+  // and stores the AB and C planes together in values.
   metal::MetalBuffer scales{};
   bool fp16Scales = false;
-  [[nodiscard]] bool isQ8() const noexcept { return static_cast<bool>(scales); }
+  Encoding encoding = Encoding::Bf16;
+  [[nodiscard]] bool isQ8() const noexcept { return encoding == Encoding::Q8; }
+  [[nodiscard]] bool isQ6() const noexcept { return encoding == Encoding::Q6; }
+  [[nodiscard]] bool quantized() const noexcept { return encoding != Encoding::Bf16; }
 };
 
 struct DraftHeadMatrix final {
@@ -109,6 +128,10 @@ struct SparseHistory final {
   metal::MetalBuffer values, valueScales;
   // One 128-byte vector and either a UE8M0 (FP8) or FP16 (INT8) scale per token.
   metal::MetalBuffer index, indexScales;
+  // Tail outside the paged pool. All six arrays use the same row order.
+  uint32_t scratchRows = 0;
+  [[nodiscard]] uint32_t slots() const { return static_cast<uint32_t>(index.sizeBytes() / SPARSE_INDEX_WIDTH); }
+  void commit(const AttentionLane &lane, uint32_t terminal) const;
 };
 
 // Scratch belongs to one command at a time. Each layer consumes the preceding
@@ -138,6 +161,7 @@ public:
   void project(metal::CommandGraph &graph, const TextMatrix &matrix, const metal::MetalBuffer &input,
                const metal::MetalBuffer &out, uint32_t rows, bool floatOutput = false,
                TextEpilogue epilogue = TextEpilogue::None) const;
+  void prepareQuantizedProjections(metal::CommandGraph &graph, const TextMatrix &matrix) const;
   void projectSplitF32Bf16(metal::CommandGraph &graph, const TextMatrix &matrix, const metal::MetalBuffer &input,
                            const metal::MetalBuffer &outF32, const metal::MetalBuffer &outBf16, uint32_t out0,
                            uint32_t out1, uint32_t rows) const;
@@ -179,7 +203,12 @@ public:
                      uint32_t baseRow = 0) const;
   void proposeProxy(metal::CommandGraph &graph, const TextMatrix &head, const ProxyDraftHead &proxy,
                     const metal::MetalBuffer &input, const metal::MetalBuffer &rowParams,
-                    const metal::MetalBuffer &idsOut, const metal::MetalBuffer &sampleDist, uint32_t rows) const;
+                    const metal::MetalBuffer &idsOut, const metal::MetalBuffer &sampleDist, uint32_t rows,
+                    uint32_t treeMask = 0) const;
+  [[nodiscard]] static bool canProjectArgmax(const TextMatrix &head, uint32_t rows) noexcept {
+    return rows && (rows <= 8 || (rows <= TEXT_Q8_ARGMAX_ROWS && head.isQ8() && !(head.inputs % 64) &&
+                                  !(head.outputs % 64)));
+  }
   void projectArgmax(metal::CommandGraph &graph, const TextMatrix &head, const metal::MetalBuffer &input,
                      const metal::MetalBuffer &idsOut, uint32_t rows, uint32_t allowMask,
                      std::span<const uint32_t> rowMasks = {}) const;
@@ -189,16 +218,16 @@ public:
                     const metal::MetalBuffer &filterRows, const metal::MetalBuffer &summaries,
                     const metal::MetalBuffer &tgSums, const metal::MetalBuffer &candidates, uint32_t rows,
                     uint32_t outputs) const;
-  void packVerifyIds(metal::CommandGraph &graph, const metal::MetalBuffer &anchorIds,
-                     const metal::MetalBuffer &draftIds, const metal::MetalBuffer &meta,
-                     const metal::MetalBuffer &targetIds, uint32_t lanes) const;
+  void packVerifyIds(metal::CommandGraph &graph, const metal::MetalBuffer &distributions,
+                     const metal::MetalBuffer &targetIds, const TextVerifyRows &rows) const;
   void packDFlashVerifyIds(metal::CommandGraph &graph, const metal::MetalBuffer &treeTokens,
                            const metal::MetalBuffer &treeSizes, const metal::MetalBuffer &meta,
                            const metal::MetalBuffer &targetIds, uint32_t lanes) const;
   void packMtpCacheRows(metal::CommandGraph &graph, const metal::MetalBuffer &targetIds,
                         const metal::MetalBuffer &batchReadout, const metal::MetalBuffer &prevReadouts,
                         const metal::MetalBuffer &meta, const metal::MetalBuffer &mtpTokens,
-                        const metal::MetalBuffer &mtpHidden, uint32_t maxCount, uint32_t lanes) const;
+                        const metal::MetalBuffer &mtpHidden, uint32_t maxCount,
+                        std::span<const AttentionLane> lanes) const;
   void gatherRows(metal::CommandGraph &graph, const metal::MetalBuffer &src, const metal::MetalBuffer &indices,
                   const metal::MetalBuffer &dst, uint32_t count) const;
 
@@ -208,8 +237,15 @@ public:
   DeltaProductBuffers delta;
 
 private:
+  struct Int8Input {
+    metal::MetalBuffer codes, scales;
+    uint32_t inputs = 0;
+  };
+  void project(metal::CommandGraph &graph, const TextMatrix &matrix, const metal::MetalBuffer &x,
+               const metal::MetalBuffer &out, uint32_t rows, bool floatOutput, TextEpilogue epilogue,
+               Int8Input *shared) const;
   bool projectFfn(metal::CommandGraph &graph, const TextMatrix &matrix, const metal::MetalBuffer &x,
-                  const metal::MetalBuffer &out, uint32_t rows, TextEpilogue epilogue) const;
+                  const metal::MetalBuffer &out, uint32_t rows, TextEpilogue epilogue, Int8Input *next = nullptr) const;
 
   metal::MetalBackend &backend_;
   DenseLinear linear_;

@@ -428,6 +428,7 @@ class StatusRouteTests(HarnessTestCase):
         self.assertNotEqual(before["id"], second.server.status()["instance"]["id"])
         self.assertEqual(before["pid"], os.getpid())
         self.assertEqual(before["model"], "test-model")
+        self.assertEqual(before["weights"], "original")
         self.assertEqual((before["host"], before["port"]), first.server.server_address)
         self.assertGreater(before["started_at"], 0)
         self.assertLessEqual(before["started_at"], time.time())

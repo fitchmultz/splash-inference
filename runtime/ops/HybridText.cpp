@@ -4,10 +4,13 @@
 #include "metal/abi/Gguf.h"
 #include "ops/BufferExtent.hpp"
 #include "ops/KernelCalibration.hpp"
+#include "ops/Q6G32.hpp"
 #include "ops/SparseSelect.hpp"
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cstring>
 #include <stdexcept>
 
 namespace splash::ops {
@@ -24,7 +27,57 @@ static_assert(kFallbackRows * SPARSE_LITETOPK_MAX_WAVES >= SPARSE_LITETOPK_MAX_R
 constexpr uint32_t kMqaRows = 16;
 constexpr uint32_t kDecodeRows = 64;
 constexpr uint32_t kInt8PrefillRows = 128;
-constexpr uint32_t kQ8M64Rows = 64;
+constexpr uint32_t kQuantM64Rows = 33;
+
+struct ProjectionKernels {
+  const char *scalar[8];
+  const char *m16, *m32, *m64;
+};
+
+struct QuantKernels {
+  ProjectionKernels bf16, f32, relu2, add;
+  const char *generic, *genericF32;
+  const char *int8, *int8Relu2, *int8Add, *int8Pack;
+};
+
+// Keep the row and epilogue sets identical across encodings. Dispatch and
+// preparation both use these literals, including the unpadded fallback.
+#define SCALAR(name, suffix) \
+  {name "1" suffix, name "2" suffix, name "3" suffix, name "4" suffix, \
+   name "5" suffix, name "6" suffix, name "7" suffix, name "8" suffix}
+#define TILES(name, suffix) name "16" suffix, name "32" suffix, name "64" suffix
+#define QUANT_KERNELS(name, suffix) { \
+  {SCALAR(name "_r", suffix), TILES(name "_m", suffix)}, \
+  {SCALAR(name "_f32_r", suffix), TILES(name "_m", "_f32" suffix)}, \
+  {SCALAR(name "_relu2_r", suffix), TILES(name "_relu2_r", suffix)}, \
+  {SCALAR(name "_add_r", suffix), TILES(name "_add_r", suffix)}, \
+  name "_bf16" suffix, name "_f32" suffix, name "_int8" suffix, \
+  name "_relu2_r128_int8" suffix, name "_add_r128_int8" suffix, name "_relu2_pack_int8" suffix}
+constexpr QuantKernels kQ8 = QUANT_KERNELS("text_project_q8", "");
+constexpr QuantKernels kQ8Half = QUANT_KERNELS("text_project_q8", "_f16");
+constexpr QuantKernels kQ6 = QUANT_KERNELS("text_project_q6", "_f16");
+#undef QUANT_KERNELS
+#undef TILES
+#undef SCALAR
+
+const QuantKernels &quantKernels(const TextMatrix &m) {
+  return m.isQ6() ? kQ6 : m.fp16Scales ? kQ8Half : kQ8;
+}
+
+void requireQuantized(const TextMatrix &m) {
+  if (m.inputs % 32 != 0) throw std::invalid_argument("quantized text matrix requires inputs % 32 == 0");
+  const uint64_t groups = uint64_t{m.inputs / 32u} * m.outputs;
+  requireBytes(m.values, m.isQ6() ? q6g32::codeBytes(groups) : groups * 32, "quantized text codes");
+  requireBytes(m.scales, groups * 2, "quantized text scales");
+}
+
+void projectInt8(CommandGraph &graph, const char *kernel, const TextMatrix &m, const MetalBuffer &codes,
+                 const MetalBuffer &scales, const MetalBuffer &out, uint32_t rows) {
+  const uint32_t rowTiles = (rows + TEXT_INT8_TILE_M - 1) / TEXT_INT8_TILE_M;
+  const uint32_t walk = m.inputs <= 3072 && rowTiles >= 16 ? 16u : std::min(rowTiles, 8u);
+  graph.add(kernel, {codes, scales, m.values, m.scales, out}, TextInt8GemmParams{rows, m.outputs, m.inputs, walk},
+            {m.outputs / TEXT_INT8_TILE_N * rowTiles, 1, 1}, {256, 1, 1});
+}
 
 uint32_t mqaSplitCount(uint32_t maxKeys, uint32_t rows) noexcept {
   if (maxKeys <= SPARSE_MQA_SPLIT_KEYS) return 1u;
@@ -154,7 +207,10 @@ HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t con
                            SparseSelect::liteScratchBytes(std::min(rows, SPARSE_LITETOPK_MAX_ROWS),
                                                           kFallbackRows, SPARSE_KEYS));
   }
-  selectScratch_ = bytes(selectBytes);
+  // Keep selection scratch after positions and fallback scores, inside the
+  // same expert arena as delta, without disturbing the projection view.
+  offset = std::min(usable, (offset + 127u) & ~uint64_t{127u});
+  selectScratch_ = temporary(selectBytes);
   const uint64_t mqaSlots = uint64_t{std::min(rows, kMqaRows)} * SPARSE_MQA_MAX_SPLITS;
   mqaPartials_ = bytes(mqaSlots * SPARSE_QUERY_HEADS * SPARSE_MQA_WIDTH * 4);
   mqaMeta_ = bytes(mqaSlots * SPARSE_QUERY_HEADS * 8);
@@ -181,21 +237,49 @@ void HybridText::initializeConstants() const noexcept {
               uint64_t{64} * LATENT_HIDDEN, uint16_t{});
 }
 
+void HybridText::prepareQuantizedProjections(CommandGraph &graph, const TextMatrix &m) const {
+  const auto &k = quantKernels(m);
+  for (const auto *ep : {&k.bf16, &k.f32, &k.relu2, &k.add}) {
+    for (const char *scalar : ep->scalar) graph.alternate(scalar);
+    graph.alternate(ep->m16);
+    graph.alternate(ep->m32);
+    graph.alternate(ep->m64);
+  }
+  graph.alternate(k.generic);
+  graph.alternate(k.genericF32);
+  if (int8Activations_) {
+    graph.alternate("text_quantize_x_per64");
+    graph.alternate(k.int8);
+    graph.alternate(k.int8Relu2);
+    graph.alternate(k.int8Add);
+    graph.alternate(k.int8Pack);
+  }
+}
+
 void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBuffer &x, const MetalBuffer &out,
                          uint32_t rows, bool floatOutput, TextEpilogue epilogue) const {
+  project(graph, m, x, out, rows, floatOutput, epilogue, nullptr);
+}
+
+void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBuffer &x, const MetalBuffer &out,
+                         uint32_t rows, bool floatOutput, TextEpilogue epilogue, Int8Input *shared) const {
   if (!rows || rows > capacity_ || !m.outputs || !m.inputs || m.inputs % 4 || m.inputs > 12288 || m.outputs > 262144)
     throw std::invalid_argument("invalid hybrid projection");
   if (epilogue != TextEpilogue::None && (floatOutput || rows > 8 || m.inputs % 8 != 0))
     throw std::invalid_argument("fused text epilogue requires bf16 rows <= 8");
   requireBytes(x, uint64_t{rows} * m.inputs * 2, "text input");
   requireBytes(out, uint64_t{rows} * m.outputs * (floatOutput ? 4 : 2), "text output");
-  if (m.isQ8()) {
-    if (m.inputs % 32 != 0) throw std::invalid_argument("Q8 text matrix requires inputs % 32 == 0");
-    requireBytes(m.values, uint64_t{m.inputs} * m.outputs, "Q8 text codes");
-    requireBytes(m.scales, uint64_t{m.inputs / 32u} * m.outputs * 2, "Q8 text scales");
+  if (m.quantized()) {
+    requireQuantized(m);
+    const auto &kernels = quantKernels(m);
     if (int8Activations_ && rows >= 64 && !floatOutput && m.outputs % TEXT_INT8_TILE_N == 0 &&
         m.inputs % 256 == 0) {
-      const uint32_t storageRows = (rows + TEXT_INT8_ROWS - 1u) / TEXT_INT8_ROWS * TEXT_INT8_ROWS;
+      const char *kernel = kernels.int8;
+      if (shared && shared->inputs == m.inputs) {
+        projectInt8(graph, kernel, m, shared->codes, shared->scales, out, rows);
+        return;
+      }
+      const uint32_t storageRows = text_int8_storage_rows(rows);
       const uint64_t actCodesBytes = uint64_t{storageRows} * m.inputs;
       const uint64_t actScalesOff = (actCodesBytes + 127u) & ~uint64_t{127u};
       const uint64_t actScalesBytes = uint64_t{storageRows} * (m.inputs / 64u) * 4u;
@@ -210,23 +294,23 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
         auto actScales = backend_.view(scratch, actScalesOff, actScalesBytes);
         graph.add("text_quantize_x_per64", {x, actCodes, actScales}, TextInt8QuantParams{rows, m.inputs, storageRows, 0u},
                   {m.inputs / 128u, storageRows / 8u, 1u}, {256u, 1u, 1u});
-        const uint32_t colTiles = m.outputs / TEXT_INT8_TILE_N;
-        const uint32_t rowTiles = (rows + TEXT_INT8_TILE_M - 1u) / TEXT_INT8_TILE_M;
-        graph.add(m.fp16Scales ? "text_project_q8_int8_f16" : "text_project_q8_int8",
-                  {std::move(actCodes), std::move(actScales), m.values, m.scales, out},
-                  TextInt8GemmParams{rows, m.outputs, m.inputs, 2u}, {colTiles * rowTiles, 1u, 1u}, {256u, 1u, 1u});
+        if (shared) *shared = {actCodes, actScales, m.inputs};
+        projectInt8(graph, kernel, m, actCodes, actScales, out, rows);
         return;
       }
     }
+    const auto &ep = floatOutput ? kernels.f32 : epilogue == TextEpilogue::Relu2 ? kernels.relu2
+                                  : epilogue == TextEpilogue::Add ? kernels.add : kernels.bf16;
     if (rows >= 9 && m.outputs % 64 == 0 && m.inputs % 64 == 0 &&
         x.sizeBytes() >= uint64_t{(rows + 15u) / 16u * 16u} * m.inputs * 2) {
-      const bool large = rows >= kQ8M64Rows && x.sizeBytes() >= uint64_t{DenseLinear::paddedRows(rows)} * m.inputs * 2;
+      const bool large = rows >= kQuantM64Rows && x.sizeBytes() >= uint64_t{DenseLinear::paddedRows(rows)} * m.inputs * 2;
       // At 2048 rows the accelerator reuses each unpacked matrix across
       // 32 row tiles. Smaller batches keep their fused tile.
       const uint64_t elements = uint64_t{m.inputs} * m.outputs;
-      if (large && rows >= 2048 && !floatOutput && backend_.capabilities().gpuClass() != GpuClass::Apple9 &&
+      if (m.isQ8() && large && rows >= 2048 && !floatOutput && backend_.capabilities().gpuClass() != GpuClass::Apple9 &&
           m.inputs % 128 == 0 && m.outputs % 128 == 0 && m.outputs <= zeros_.sizeBytes() / 2 &&
           elements * 2 <= unpacked_.sizeBytes()) {
+        if (shared) *shared = {};
         graph.add(m.fp16Scales ? "text_unpack_q8_f16" : "text_unpack_q8", {m.values, m.scales, unpacked_},
                   {elements / 1024, 1, 1}, {256, 1, 1});
         graph.add("dense_linear_m64n128s4_striped", {x, unpacked_, zeros_, out},
@@ -234,68 +318,24 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
                   {m.outputs / 128u * 16u, (rows + 1023u) / 1024u, 1}, {128, 1, 1});
         return;
       }
-      const char *m16 = floatOutput ? (m.fp16Scales ? "text_project_q8_m16_f32_f16" : "text_project_q8_m16_f32")
-                                    : (m.fp16Scales ? "text_project_q8_m16_f16" : "text_project_q8_m16");
-      const char *m64 = floatOutput ? (m.fp16Scales ? "text_project_q8_m64_f32_f16" : "text_project_q8_m64_f32")
-                                    : (m.fp16Scales ? "text_project_q8_m64_f16" : "text_project_q8_m64");
-      const uint32_t tile = large ? 64u : 16u;
-      graph.add(large ? m64 : m16, {x, m.values, m.scales, out}, TextProjectionParams{m.inputs, m.outputs, rows},
+      const bool medium = rows > 16 && rows <= 32;
+      const uint32_t tile = large ? 64u : medium ? 32u : 16u;
+      graph.add(large ? ep.m64 : medium ? ep.m32 : ep.m16, {x, m.values, m.scales, out},
+                TextProjectionParams{m.inputs, m.outputs, rows},
                 {m.outputs / 64u, (rows + tile - 1u) / tile, 1}, {128, 1, 1});
-      // A 64-row warmup may take the INT8 activation path instead of this tile.
-      if (graph.preparesAlternates() && !large && capacity_ >= kQ8M64Rows) graph.alternate(m64);
-    } else if (rows <= 4) {
-      static constexpr const char *kQ8Bf16[2][4] = {
-          {"text_project_q8_r1", "text_project_q8_r2", "text_project_q8_r3", "text_project_q8_r4"},
-          {"text_project_q8_r1_f16", "text_project_q8_r2_f16", "text_project_q8_r3_f16", "text_project_q8_r4_f16"}};
-      static constexpr const char *kQ8F32[2][4] = {
-          {"text_project_q8_f32_r1", "text_project_q8_f32_r2", "text_project_q8_f32_r3", "text_project_q8_f32_r4"},
-          {"text_project_q8_f32_r1_f16", "text_project_q8_f32_r2_f16", "text_project_q8_f32_r3_f16",
-           "text_project_q8_f32_r4_f16"}};
-      static constexpr const char *kQ8Relu2[2][4] = {
-          {"text_project_q8_relu2_r1", "text_project_q8_relu2_r2", "text_project_q8_relu2_r3",
-           "text_project_q8_relu2_r4"},
-          {"text_project_q8_relu2_r1_f16", "text_project_q8_relu2_r2_f16", "text_project_q8_relu2_r3_f16",
-           "text_project_q8_relu2_r4_f16"}};
-      static constexpr const char *kQ8Add[2][4] = {
-          {"text_project_q8_add_r1", "text_project_q8_add_r2", "text_project_q8_add_r3", "text_project_q8_add_r4"},
-          {"text_project_q8_add_r1_f16", "text_project_q8_add_r2_f16", "text_project_q8_add_r3_f16",
-           "text_project_q8_add_r4_f16"}};
-      const uint32_t fi = m.fp16Scales ? 1u : 0u;
-      const char *const *table =
-          floatOutput ? kQ8F32[fi]
-                      : (epilogue == TextEpilogue::Relu2 ? kQ8Relu2[fi]
-                                                         : (epilogue == TextEpilogue::Add ? kQ8Add[fi] : kQ8Bf16[fi]));
-      graph.add(table[rows - 1], {x, m.values, m.scales, out}, TextProjectionParams{m.inputs, m.outputs, rows},
-                {(m.outputs + 7u) / 8u, 1, 1}, {128, 1, 1});
+      // Warmup samples nine rows; a 64-row sample may take the INT8 path.
+      if (graph.preparesAlternates() && rows == 9) {
+        if (capacity_ > 16) graph.alternate(ep.m32);
+        if (capacity_ >= kQuantM64Rows) graph.alternate(ep.m64);
+      }
     } else if (rows <= 8) {
-      // Keep rows 5..8 (prompt lookup / DFlash2 verify) on the exact FP32
-      // scalar Q8 path so greedy decode stays bit-identical to rows 1..4.
-      static constexpr const char *kQ8Bf16[2][4] = {
-          {"text_project_q8_r5", "text_project_q8_r6", "text_project_q8_r7", "text_project_q8_r8"},
-          {"text_project_q8_r5_f16", "text_project_q8_r6_f16", "text_project_q8_r7_f16", "text_project_q8_r8_f16"}};
-      static constexpr const char *kQ8F32[2][4] = {
-          {"text_project_q8_f32_r5", "text_project_q8_f32_r6", "text_project_q8_f32_r7", "text_project_q8_f32_r8"},
-          {"text_project_q8_f32_r5_f16", "text_project_q8_f32_r6_f16", "text_project_q8_f32_r7_f16",
-           "text_project_q8_f32_r8_f16"}};
-      static constexpr const char *kQ8Relu2[2][4] = {
-          {"text_project_q8_relu2_r5", "text_project_q8_relu2_r6", "text_project_q8_relu2_r7",
-           "text_project_q8_relu2_r8"},
-          {"text_project_q8_relu2_r5_f16", "text_project_q8_relu2_r6_f16", "text_project_q8_relu2_r7_f16",
-           "text_project_q8_relu2_r8_f16"}};
-      static constexpr const char *kQ8Add[2][4] = {
-          {"text_project_q8_add_r5", "text_project_q8_add_r6", "text_project_q8_add_r7", "text_project_q8_add_r8"},
-          {"text_project_q8_add_r5_f16", "text_project_q8_add_r6_f16", "text_project_q8_add_r7_f16",
-           "text_project_q8_add_r8_f16"}};
-      const uint32_t fi = m.fp16Scales ? 1u : 0u;
-      const char *const *table =
-          floatOutput ? kQ8F32[fi]
-                      : (epilogue == TextEpilogue::Relu2 ? kQ8Relu2[fi]
-                                                         : (epilogue == TextEpilogue::Add ? kQ8Add[fi] : kQ8Bf16[fi]));
-      graph.add(table[rows - 5], {x, m.values, m.scales, out}, TextProjectionParams{m.inputs, m.outputs, rows},
-                {(m.outputs + 3u) / 4u, 1, 1}, {128, 1, 1});
+      // The dual-column scalar kernel handles up to four rows; the
+      // single-column variant keeps the same FP32 dot order for 5..8.
+      const uint32_t cols = rows <= 4 ? 8 : 4;
+      graph.add(ep.scalar[rows - 1], {x, m.values, m.scales, out}, TextProjectionParams{m.inputs, m.outputs, rows},
+                {(m.outputs + cols - 1) / cols, 1, 1}, {128, 1, 1});
     } else {
-      const char *name = floatOutput ? (m.fp16Scales ? "text_project_q8_f32_f16" : "text_project_q8_f32")
-                                     : (m.fp16Scales ? "text_project_q8_bf16_f16" : "text_project_q8_bf16");
+      const char *name = floatOutput ? kernels.genericF32 : kernels.generic;
       graph.add(name, {x, m.values, m.scales, out}, TextProjectionParams{m.inputs, m.outputs, rows},
                 {(m.outputs + 7u) / 8u, (rows + 7u) / 8u, 1});
     }
@@ -529,7 +569,7 @@ bool HybridText::concurrentDecode(uint32_t rows) const noexcept {
 // Both FFN inputs are padded, and neither they nor their destinations share
 // the unpack arena. Keep the same activation and weight rounding as project().
 bool HybridText::projectFfn(CommandGraph &graph, const TextMatrix &m, const MetalBuffer &x, const MetalBuffer &out,
-                            uint32_t rows, TextEpilogue epilogue) const {
+                            uint32_t rows, TextEpilogue epilogue, Int8Input *next) const {
   if (rows > capacity_ || !m.inputs || m.inputs > 12288 || m.inputs % 128 || !m.outputs || m.outputs % 128 ||
       m.outputs > zeros_.sizeBytes() / 2)
     return false;
@@ -539,37 +579,42 @@ bool HybridText::projectFfn(CommandGraph &graph, const TextMatrix &m, const Meta
   const char *bf16 = add ? "text_project_bf16_add_r64" : "text_project_bf16_relu2_r64";
   const TextProjectionParams params{m.inputs, m.outputs, rows};
   const uint64_t elements = uint64_t{m.outputs} * m.inputs;
-  if (m.isQ8()) {
-    requireBytes(m.values, elements, "Q8 FFN codes");
-    requireBytes(m.scales, elements / 16, "Q8 FFN scales");
-    const char *int8 = m.fp16Scales ? (add ? "text_project_q8_add_r128_int8_f16" : "text_project_q8_relu2_r128_int8_f16")
-                                    : (add ? "text_project_q8_add_r128_int8" : "text_project_q8_relu2_r128_int8");
+  if (m.quantized()) {
+    requireQuantized(m);
+    const auto &kernels = quantKernels(m);
+    const char *int8 = add ? kernels.int8Add : kernels.int8Relu2;
+    const char *packed = kernels.int8Pack;
     const bool quantize = int8Activations_ && m.inputs % 256 == 0;
-    const uint32_t storage = (rows + TEXT_INT8_ROWS - 1) / TEXT_INT8_ROWS * TEXT_INT8_ROWS;
+    const uint32_t storage = text_int8_storage_rows(rows);
     const uint64_t bytes = uint64_t{storage} * m.inputs;
     if (quantize && rows >= 64 && bytes + bytes / 16 <= unpacked_.sizeBytes()) {
       auto codes = backend_.view(unpacked_, 0, bytes);
       auto scales = backend_.view(unpacked_, bytes, bytes / 16);
       graph.add("text_quantize_x_per64", {x, codes, scales}, TextInt8QuantParams{rows, m.inputs, storage, 0},
                 {m.inputs / 128, storage / 8, 1});
-      const uint32_t tiles = (m.outputs / TEXT_INT8_TILE_N) * ((rows + TEXT_INT8_TILE_M - 1) / TEXT_INT8_TILE_M);
-      graph.add(int8, {std::move(codes), std::move(scales), m.values, m.scales, out},
-                TextInt8GemmParams{rows, m.outputs, m.inputs, 2}, {tiles, 1, 1});
+      if (next) {
+        const uint64_t size = uint64_t{storage} * m.outputs;
+        *next = {backend_.view(out, 0, size), backend_.view(out, size, size / 16), m.outputs};
+      }
+      projectInt8(graph, next ? packed : int8, m, codes, scales, out, rows);
       return true;
     }
-    const bool unpack = backend_.capabilities().gpuClass() != GpuClass::Apple9 && elements * 2 <= unpacked_.sizeBytes();
+    const bool unpack = m.isQ8() && backend_.capabilities().gpuClass() != GpuClass::Apple9 &&
+                        elements * 2 <= unpacked_.sizeBytes();
     if (rows < 2048 || !unpack) {
-      const uint32_t tile = rows < 32 ? 16 : 64;
-      const char *small = m.fp16Scales ? (add ? "text_project_q8_add_r16_f16" : "text_project_q8_relu2_r16_f16")
-                                       : (add ? "text_project_q8_add_r16" : "text_project_q8_relu2_r16");
-      const char *large = m.fp16Scales ? (add ? "text_project_q8_add_r64_f16" : "text_project_q8_relu2_r64_f16")
-                                       : (add ? "text_project_q8_add_r64" : "text_project_q8_relu2_r64");
-      graph.add(tile == 16 ? small : large, {x, m.values, m.scales, out}, params,
+      const uint32_t tile = rows <= 16 ? 16 : rows <= 32 ? 32 : 64;
+      const auto &ep = add ? kernels.add : kernels.relu2;
+      graph.add(tile == 16 ? ep.m16 : tile == 32 ? ep.m32 : ep.m64, {x, m.values, m.scales, out}, params,
                 {m.outputs / 64, (rows + tile - 1) / tile, 1}, {128, 1, 1});
       // Pipeline preparation samples the shared FFN at nine rows.
       if (graph.preparesAlternates() && tile == 16) {
-        if (capacity_ >= 32) graph.alternate(large);
-        if (capacity_ >= 64 && quantize) graph.alternate(int8);
+        if (capacity_ > 16) graph.alternate(ep.m32);
+        if (capacity_ > 32) graph.alternate(ep.m64);
+        if (capacity_ >= 64 && quantize) {
+          graph.alternate("text_quantize_x_per64");
+          graph.alternate(int8);
+          if (next) graph.alternate(packed);
+        }
         if (capacity_ >= 2048 && unpack && !quantize) graph.alternate(bf16);
       }
       return true;
@@ -589,8 +634,12 @@ void HybridText::dense(CommandGraph &graph, const TextMatrix &up, const TextMatr
                              ? decodeSharedExpanded_ : expanded_;
   if (up.outputs % 256 || up.outputs > 12288 || down.inputs != up.outputs)
     throw std::invalid_argument("invalid squared ReLU projection");
-  if (rows > 8 && projectFfn(graph, up, input, expanded, rows, TextEpilogue::Relu2)) {
-    project(graph, down, expanded, update, rows);
+  Int8Input next;
+  const bool pack = down.quantized() && down.outputs % TEXT_INT8_TILE_N == 0;
+  if (rows > 8 && projectFfn(graph, up, input, expanded, rows, TextEpilogue::Relu2, pack ? &next : nullptr)) {
+    project(graph, down, expanded, update, rows, false, TextEpilogue::None, &next);
+    if (graph.preparesAlternates() && capacity_ >= 64 && int8Activations_ && pack)
+      graph.alternate(quantKernels(down).int8);
     return;
   }
   if (rows <= 8 && up.inputs % 8 == 0) {
@@ -627,7 +676,8 @@ void HybridText::routedPrepare(CommandGraph &graph, const LatentWeights &w, uint
   if (rows >= 128) {
     const auto *int8 = prefillInt8(w, rows, isPrefill);
     const uint32_t expand = int8 ? LATENT_INT8_TILE : LATENT_EXPAND_TILE;
-    const GroupParams params{count, 64u, LATENT_HIDDEN / expand, LATENT_WIDTH / LATENT_CONTRACT_TILE};
+    const GroupParams params{count, int8 ? LATENT_INT8_ROWS : 64u, LATENT_HIDDEN / expand,
+                             LATENT_WIDTH / LATENT_CONTRACT_TILE};
     if (int8 && int8->corrections) {
       // Retain each expert's grouped row range in the dead router logits.
       graph.add("latent_group_ranges", {routes_, grouped_, tileDescs_, logits_}, params, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
@@ -682,7 +732,7 @@ void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint
       requireBytes(m->scales, elements / 32, "expert scales");
     }
     if (rows >= 128) {
-      const uint32_t tiles = count / 64 + LATENT_EXPERTS;
+      const uint32_t tiles = count / (int8 ? LATENT_INT8_ROWS : 64u) + LATENT_EXPERTS;
       if (int8) {
         // The grouped routes survive both projections. Reuse the original
         // IDs for W1 token scales, then W2 grouped row scales.
@@ -693,13 +743,13 @@ void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint
                   {groupedInt8_, w.expand.codes, w.expand.scales, grouped_, tileDescs_, expertHidden_,
                    int8->expandBase, routes_},
                   kExpertPairs, {LATENT_HIDDEN / LATENT_INT8_TILE, tiles, 1}, metal::IndirectGrid{tileDescs_, 0},
-                  {LATENT_INT8_TILE, 1, 1});
+                  {LATENT_INT8_THREADS, 1, 1});
         graph.add("latent_quantize_hidden", {expertHidden_, routes_}, {count, 1, 1}, {32, 1, 1});
         graph.add("latent_contract_int8",
                   {expertHidden_, w.contract.codes, w.contract.scales, grouped_, tileDescs_, delta.packed,
                    int8->contractBase, routes_},
                   kExpertPairs, {LATENT_WIDTH / LATENT_INT8_TILE, tiles, 1}, metal::IndirectGrid{tileDescs_, 16},
-                  {LATENT_INT8_TILE, 1, 1});
+                  {LATENT_INT8_THREADS, 1, 1});
         if (int8->corrections)
           graph.add("latent_correct_int8",
                     {expertHidden_, w.contract.codes, w.contract.scales, grouped_, logits_, delta.packed,
@@ -747,6 +797,24 @@ void HybridText::routed(CommandGraph &graph, const LatentWeights &w, uint32_t ro
   routedExecute(graph, w, rows, isPrefill);
 }
 
+void SparseHistory::commit(const AttentionLane &lane, uint32_t terminal) const {
+  const auto *pages = static_cast<const uint32_t *>(lane.pages.contents());
+  const uint32_t total = slots();
+  const uint32_t first = total - scratchRows + lane.scratchOffset;
+  uint32_t pos = lane.position;
+  for (uint32_t path = lane.tree[terminal].ancestors; path; path &= path - 1, ++pos) {
+    const uint32_t src = first + std::countr_zero(path);
+    constexpr uint32_t page = SPLASH_TARGET_KV_BLOCK_TOKENS;
+    const uint32_t dst = pages[pos / page] * page + pos % page;
+    for (const auto *buffer : {&keys, &keyScales, &values, &valueScales, &index, &indexScales}) {
+      if (!*buffer) continue;
+      auto *data = static_cast<uint8_t *>(buffer->contents());
+      const size_t bytes = buffer->sizeBytes() / total;
+      std::memcpy(data + dst * bytes, data + src * bytes, bytes);
+    }
+  }
+}
+
 void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const SparseHistory &cache,
                            uint32_t offset, uint32_t rows, SparsePass pass) const {
   const AttentionLane single{0u, rows, offset, pages};
@@ -759,10 +827,23 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
   uint32_t totalRows = 0;
   bool anySparse = false;
   for (const auto &lane : lanes) {
-    if (!lane.rows || lane.rowOffset != totalRows || uint64_t{lane.position} + lane.rows > context_ || !lane.pages)
+    if (!lane.rows || lane.rowOffset != totalRows || !lane.pages || lane.position >= context_)
       throw std::invalid_argument("invalid sparse attention range");
+    uint32_t length = lane.rows;
+    if (!lane.tree.empty()) {
+      if (lane.tree.size() != lane.rows || lane.tree.size() > kNarrowLaneRows || lane.scratchOffset >= cache.scratchRows)
+        throw std::invalid_argument("invalid sparse attention tree");
+      length = 0;
+      for (const auto &node : lane.tree) {
+        if (std::popcount(node.ancestors) != node.depth + 1 ||
+            static_cast<uint32_t>(std::bit_width(node.ancestors)) > cache.scratchRows - lane.scratchOffset)
+          throw std::invalid_argument("invalid sparse attention path");
+        length = std::max(length, node.depth + 1u);
+      }
+    }
+    if (length > context_ - lane.position) throw std::invalid_argument("invalid sparse attention range");
+    if (lane.position + length > SPARSE_KEYS) anySparse = true;
     totalRows += lane.rows;
-    if (lane.position + lane.rows > SPARSE_KEYS) anySparse = true;
   }
   if (!totalRows || totalRows > capacity_) throw std::invalid_argument("invalid sparse attention range");
   enum class KvFormat { Bf16, Fp8, Q8 };
@@ -785,13 +866,19 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
     graph.add("sparse_layer_norm", {std::move(x), std::move(weight), std::move(bias), std::move(out)}, width,
               {totalRows, 1, 1}, {128, 1, 1});
   };
+  // Append and norm don't touch the projection scratch. Index Q, whose
+  // input is normalized, takes ownership only after the four readers.
+  Int8Input shared;
+  auto projectInput = [&](const TextMatrix &matrix, const MetalBuffer &out) {
+    project(graph, matrix, input, out, totalRows, false, TextEpilogue::None, &shared);
+  };
   const bool packedKvIk = w.kvIndexK.values && totalRows <= 8 && w.kvIndexK.inputs % 8 == 0;
   if (packedKvIk) {
     projectSplit3(graph, w.kvIndexK, input, keys_, values_, indexK_, w.k.outputs, w.v.outputs, w.indexK.outputs,
                   totalRows);
   } else {
-    project(graph, w.k, input, keys_, totalRows);
-    project(graph, w.v, input, values_, totalRows);
+    projectInput(w.k, keys_);
+    projectInput(w.v, values_);
   }
   // Only the per-row metadata is bounded. Project the whole step once and
   // batch consecutive lanes; a single long prefill keeps its own kernels.
@@ -802,15 +889,23 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
     SparseBatchRows meta{};
   };
   metal::InlineVector<Batch, 2> batches;
+  const auto suffix = [&](const AttentionLane &lane, uint32_t r) {
+    if (lane.tree.empty()) return SparseSuffix{};
+    return SparseSuffix{lane.position, cache.slots() - cache.scratchRows + lane.scratchOffset, lane.tree[r].ancestors};
+  };
   for (auto rest = lanes; !rest.empty();) {
+    // Tree rows need their own suffix lookup and decode's 128-key splits.
+    // The shared four-query score kernel only accepts linear runs.
+    const bool tree = !rest.front().tree.empty();
+    const uint32_t batchLimit = tree ? kMqaRows : SPARSE_MAX_BATCH_ROWS;
     auto &batch = batches.emplace_back();
     batch.rows = rest.front().rows;
     size_t count = 1;
-    while (count < rest.size() && batch.rows + rest[count].rows <= SPARSE_MAX_BATCH_ROWS)
+    while (count < rest.size() && !rest[count].tree.empty() == tree && batch.rows + rest[count].rows <= batchLimit)
       batch.rows += rest[count++].rows;
     batch.lanes = rest.first(count);
     rest = rest.subspan(count);
-    if (count == 1) {
+    if (count == 1 && batch.lanes.front().tree.empty()) {
       batch.maxKeys = std::min(batch.lanes.front().position + batch.rows, SPARSE_KEYS);
       continue;
     }
@@ -821,9 +916,10 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
     for (uint32_t l = 0; l < count; ++l) {
       const auto &lane = batch.lanes[l];
       batch.pageTables->push_back(lane.pages);
-      batch.maxKeys = std::max(batch.maxKeys, std::min(lane.position + lane.rows, SPARSE_KEYS));
       for (uint32_t r = 0; r < lane.rows; ++r, ++row) {
-        batch.meta.row[row] = {lane.position + r, l, row, 0u};
+        const uint32_t pos = lane.logicalPosition(r);
+        batch.maxKeys = std::max(batch.maxKeys, std::min(pos + 1, SPARSE_KEYS));
+        batch.meta.row[row] = {pos, l, row, 0u, suffix(lane, r)};
       }
     }
   }
@@ -869,7 +965,7 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
   };
   append(keys_, cache.keys, cache.keyScales, false);
   append(values_, cache.values, cache.valueScales, false);
-  if (!packedKvIk) project(graph, w.indexK, input, indexK_, totalRows);
+  if (!packedKvIk) projectInput(w.indexK, indexK_);
   norm(indexK_, w.normK, w.biasK, keys_, SPARSE_INDEX_WIDTH);
   append(keys_, cache.index, cache.indexScales, true);
   if (pass == SparsePass::PredictionCache) return;
@@ -877,7 +973,7 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
   if (packedQHeads) {
     projectSplit2(graph, w.qHeads, input, queries_, indexHeads_, w.q.outputs, w.heads.outputs, totalRows);
   } else {
-    project(graph, w.q, input, queries_, totalRows);
+    projectInput(w.q, queries_);
   }
   if (anySparse) {
     norm(input, w.normQ, w.biasQ, expanded_, WIDE_WIDTH);
@@ -913,13 +1009,15 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
         for (uint32_t l = 0; l < batch.lanes.size(); ++l) {
           const auto &lane = batch.lanes[l];
           const uint32_t dense = lane.position < SPARSE_KEYS ? SPARSE_KEYS - lane.position : 0;
-          for (uint32_t r = dense; r < lane.rows; ++r) {
-            const uint32_t pos = lane.position + r, row = lane.rowOffset + r;
+          for (uint32_t r = lane.tree.empty() ? dense : 0; r < lane.rows; ++r) {
+            const uint32_t pos = lane.logicalPosition(r), row = lane.rowOffset + r;
+            if (pos < SPARSE_KEYS) continue;
             const uint32_t stride = std::max(selParams.score_stride, pos + 1);
             if (sizeof(float) * stride * (sparseMeta.total_rows + 1) > scores_.sizeBytes()) select();
             const uint32_t s = sparseMeta.total_rows++;
             // Each run names its page table, first query and compact score row.
-            if (!s || (r - dense) % 4 == 0) sparseMeta.row[runs++] = {pos, l, row, s};
+            if (!lane.tree.empty() || !s || (r - dense) % 4 == 0)
+              sparseMeta.row[runs++] = {pos, l, row, s, suffix(lane, r)};
             selParams.lengths[s] = pos + 1;
             selParams.dst_rows[s] = row;
             selParams.score_stride = std::max(selParams.score_stride, pos + 1);
@@ -1045,7 +1143,7 @@ void HybridText::predict(CommandGraph &graph, const PredictionWeights &w, const 
 void HybridText::predict(CommandGraph &graph, const PredictionWeights &w, const SparseHistory &cache,
                          const MetalBuffer &ids, const MetalBuffer &embedding, const MetalBuffer &hidden,
                          std::span<const AttentionLane> lanes, bool cacheOnly) const {
-  predict(graph, w, cache, ids, TextMatrix{embedding, 262144u, WIDE_WIDTH, {}}, hidden, lanes, cacheOnly);
+  predict(graph, w, cache, ids, TextMatrix{embedding, 262144u, WIDE_WIDTH}, hidden, lanes, cacheOnly);
 }
 
 void HybridText::predict(CommandGraph &graph, const PredictionWeights &w, const SparseHistory &cache,
@@ -1176,7 +1274,7 @@ void HybridText::packProxyRows(CommandGraph &graph, const TextMatrix &head, cons
 
 void HybridText::proposeProxy(CommandGraph &graph, const TextMatrix &head, const ProxyDraftHead &proxy,
                               const MetalBuffer &in, const MetalBuffer &rowParams, const MetalBuffer &idsOut,
-                              const MetalBuffer &sampleDist, uint32_t rows) const {
+                              const MetalBuffer &sampleDist, uint32_t rows, uint32_t treeMask) const {
   if (!rows || rows > 8 || head.inputs != WIDE_WIDTH || !proxy.activeRows || proxy.activeRows > proxy.capacityRows ||
       proxy.activeRows > TEXT_PROXY_TOTAL_ROWS || proxy.capacityRows % TEXT_PROXY_TILE_ROWS != 0)
     throw std::invalid_argument("invalid proxy draft proposal");
@@ -1196,7 +1294,7 @@ void HybridText::proposeProxy(CommandGraph &graph, const TextMatrix &head, const
   graph.add("text_proxy_score",
             {proxyXHalf_, proxyXBias_, proxy.codes, proxy.scales, proxy.dv2v, rowParams, proxyCandVal_, proxyCandRow_},
             TextProxyScoreParams{head.inputs, head.outputs, nTiles, rows}, {scoreTiles, 1, 1}, {128, 1, 1});
-  const TextProxyRescoreParams rp{head.inputs, head.outputs, nTiles * 4u, rows};
+  const TextProxyRescoreParams rp{head.inputs, head.outputs, nTiles * 4u, rows, treeMask};
   if (head.isQ8()) {
     requireBytes(head.values, uint64_t{head.inputs} * head.outputs, "Q8 proxy rescore codes");
     requireBytes(head.scales, uint64_t{head.inputs / 32u} * head.outputs * 2u, "Q8 proxy rescore scales");
@@ -1214,7 +1312,7 @@ void HybridText::proposeProxy(CommandGraph &graph, const TextMatrix &head, const
 void HybridText::projectArgmax(CommandGraph &graph, const TextMatrix &head, const MetalBuffer &in,
                                const MetalBuffer &idsOut, uint32_t rows, uint32_t allowMask,
                                std::span<const uint32_t> rowMasks) const {
-  if (!rows || rows > 8) throw std::invalid_argument("invalid argmax row count");
+  if (!canProjectArgmax(head, rows)) throw std::invalid_argument("invalid argmax row count");
   if (head.isQ8()) {
     if (head.inputs % 32 != 0) throw std::invalid_argument("Q8 argmax head requires inputs % 32 == 0");
     requireBytes(head.values, uint64_t{head.inputs} * head.outputs, "Q8 argmax head codes");
@@ -1222,7 +1320,8 @@ void HybridText::projectArgmax(CommandGraph &graph, const TextMatrix &head, cons
   } else {
     requireBytes(head.values, uint64_t{head.inputs} * head.outputs * 2, "argmax head");
   }
-  requireBytes(in, uint64_t{rows} * head.inputs * 2, "argmax input");
+  const uint32_t storageRows = rows <= 8 ? rows : rows <= 16 ? 16 : 32;
+  requireBytes(in, uint64_t{storageRows} * head.inputs * 2, "argmax input");
   requireBytes(idsOut, uint64_t{rows} * 4, "argmax ids");
   const uint32_t groups = (head.outputs + 63) / 64;
   const uint64_t bytes = uint64_t{rows} * groups * 4;
@@ -1234,7 +1333,12 @@ void HybridText::projectArgmax(CommandGraph &graph, const TextMatrix &head, cons
     if (rowMasks.size() < rows) throw std::invalid_argument("missing per-row argmax masks");
     for (uint32_t r = 0; r < rows; ++r) p.row_masks[r] = rowMasks[r];
   }
-  if (head.isQ8()) {
+  if (rows > 8) {
+    const char *m16 = head.fp16Scales ? "text_project_q8_argmax_m16_f16" : "text_project_q8_argmax_m16";
+    const char *m32 = head.fp16Scales ? "text_project_q8_argmax_m32_f16" : "text_project_q8_argmax_m32";
+    graph.add(rows <= 16 ? m16 : m32, {in, head.values, head.scales, values, indices}, p, {groups, 1, 1}, {128, 1, 1});
+    if (graph.preparesAlternates() && capacity_ > 16) graph.alternate(m32);
+  } else if (head.isQ8()) {
     graph.add(head.fp16Scales ? "text_project_q8_argmax_f16" : "text_project_q8_argmax",
               {in, head.values, head.scales, values, indices}, p, {groups, 1, 1});
   } else {
@@ -1279,10 +1383,10 @@ void HybridText::filterLogits(CommandGraph &graph, const MetalBuffer &logits, co
             {256, 1, 1});
 }
 
-void HybridText::packVerifyIds(CommandGraph &graph, const MetalBuffer &anchorIds, const MetalBuffer &draftIds,
-                               const MetalBuffer &meta, const MetalBuffer &targetIds, uint32_t lanes) const {
-  if (!lanes || lanes > 8) throw std::invalid_argument("invalid verify pack lanes");
-  graph.add("pack_verify_ids", {anchorIds, draftIds, meta, targetIds}, lanes, {1, 1, 1}, {32, 1, 1});
+void HybridText::packVerifyIds(CommandGraph &graph, const MetalBuffer &distributions, const MetalBuffer &targetIds,
+                               const TextVerifyRows &rows) const {
+  if (!rows.count || rows.count > std::size(rows.rows)) throw std::invalid_argument("invalid verify pack rows");
+  graph.add("pack_verify_ids", {distributions, targetIds}, rows, {1, 1, 1}, {64, 1, 1});
 }
 
 void HybridText::packDFlashVerifyIds(CommandGraph &graph, const MetalBuffer &treeTokens, const MetalBuffer &treeSizes,
@@ -1294,10 +1398,17 @@ void HybridText::packDFlashVerifyIds(CommandGraph &graph, const MetalBuffer &tre
 void HybridText::packMtpCacheRows(CommandGraph &graph, const MetalBuffer &targetIds, const MetalBuffer &batchReadout,
                                   const MetalBuffer &prevReadouts, const MetalBuffer &meta,
                                   const MetalBuffer &mtpTokens, const MetalBuffer &mtpHidden, uint32_t maxCount,
-                                  uint32_t lanes) const {
-  if (!lanes || !maxCount) throw std::invalid_argument("invalid MTP cache pack shape");
+                                  std::span<const AttentionLane> lanes) const {
+  if (lanes.empty() || lanes.size() > 8 || !maxCount) throw std::invalid_argument("invalid MTP cache pack shape");
+  TextPackCacheParams p{WIDE_WIDTH, static_cast<uint32_t>(lanes.size()), 0, {}};
+  for (uint32_t l = 0; l < lanes.size(); ++l) {
+    if (lanes[l].tree.empty()) continue;
+    p.trees |= 1u << l;
+    for (uint32_t k = 1; k < lanes[l].tree.size(); ++k)
+      p.parent[l][k] = static_cast<uint8_t>(lanes[l].tree[k].parent);
+  }
   graph.add("pack_mtp_cache_rows", {targetIds, batchReadout, prevReadouts, meta, mtpTokens, mtpHidden},
-            TextPackCacheParams{WIDE_WIDTH, lanes}, {maxCount, lanes, 1});
+            p, {maxCount, p.lanes, 1});
 }
 
 void HybridText::gatherRows(CommandGraph &graph, const MetalBuffer &src, const MetalBuffer &indices,

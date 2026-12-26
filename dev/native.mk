@@ -16,7 +16,7 @@ CPU_TESTS := vision-preparation attention-sweep backend-benchmark decode-profile
 	video-frames safetensors-checkpoint model-configuration family-values weight-source gguf-file gguf-reference \
 	gguf-planner linear-plan operator-workspace ane-ffn-startup execution-plans kernel-selection \
 	model-execution-plans draft-vocabulary command-limits kv-page-cache draft-context-plan weight-residency \
-	runtime-bootstrap native-arguments runtime-metrics memory-governor q8-paged-kv $(CONTROL_PLANE_TESTS) \
+	runtime-bootstrap native-arguments runtime-metrics memory-governor q8-paged-kv q6-g32 $(CONTROL_PLANE_TESTS) \
 	cache-property engine-sim
 # Every hash the weight tests compare against, and how to update them.
 WEIGHT_GOLDENS := dev/tests/fixtures/weight-goldens/goldens.json
@@ -200,6 +200,7 @@ $T/weight-residency: dev/tests/engine/weight_residency_test.cpp
 $T/runtime-metrics: dev/tests/engine/runtime_metrics_test.cpp
 $T/memory-governor: dev/tests/engine/memory_governor_test.cpp
 $T/q8-paged-kv: dev/tests/engine/q8_paged_kv_test.cc
+$T/q6-g32: dev/tests/engine/q6_g32_test.cpp
 $T/legacy-weight-cache: dev/tests/engine/legacy_weight_cache_test.cpp
 $T/video-frames: dev/tests/engine/video_frames_test.mm
 # What the test and the clip writer draw their clips with.

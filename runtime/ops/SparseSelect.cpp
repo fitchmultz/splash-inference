@@ -165,11 +165,12 @@ void SparseSelect::addLiteTopK(metal::MetalBackend &backend, metal::CommandGraph
   graph.add("sparse_lite_threshold", {cands, thresholds, counts, fallbackCount}, p,
             {p.rows, 1u, 1u}, {SPARSE_SELECT_THREADS, 1u, 1u});
 
-  // Stage 2: Reuse each key tile across the entire batch.
-  const uint32_t keyTiles = static_cast<uint32_t>((endKeys + SPARSE_LITETOPK_TILE_KEYS - 1u) / SPARSE_LITETOPK_TILE_KEYS);
+  // Stage 2: A group pipelines two 64-key tiles across the entire batch.
+  const uint32_t groups =
+      static_cast<uint32_t>((endKeys + SPARSE_LITETOPK_FILTER_KEYS - 1u) / SPARSE_LITETOPK_FILTER_KEYS);
   graph.add("sparse_lite_score_filter",
             {qCodes, keys, keyScales, weights, pages, qScales, thresholds, counts, cands}, p,
-            {keyTiles, 1u, 1u}, scoreThreads);
+            {groups, 1u, 1u}, scoreThreads);
 
   // Stage 3: Exact in-TG radix Top-K + bitonic sort for valid rows; record underfill/overflow rows.
   graph.add("sparse_lite_select", {counts, cands, positions, fallbackCount, fallbackRows}, p,
@@ -177,6 +178,7 @@ void SparseSelect::addLiteTopK(metal::MetalBackend &backend, metal::CommandGraph
 
   // Stage 4: Zero-sync GPU-indirect exact fallback for any underfilled/overflowed rows.
   graph.add("sparse_lite_fallback_plan", {fallbackCount, waves}, p, {1u, 1u, 1u}, {32u, 1u, 1u});
+  const uint32_t keyTiles = static_cast<uint32_t>((endKeys + SPARSE_LITETOPK_TILE_KEYS - 1u) / SPARSE_LITETOPK_TILE_KEYS);
   const uint32_t maxFallbackShards = selectShards(endKeys, 1u, p.top_k, true);
   for (uint32_t w = 0; w < numWaves; ++w) {
     const uint64_t waveOff = offsetof(Meta, waves) + uint64_t{w} * sizeof(SparseLiteFallbackWave);

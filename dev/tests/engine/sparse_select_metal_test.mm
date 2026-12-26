@@ -7,6 +7,7 @@
 #include <bit>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -115,6 +116,7 @@ enum class LitePattern {
   Random,
   NegativeWeightsAndSignedZeros,
   AllEqualTies,
+  NegativeInfinity,
   ClusteredPeaks,
 };
 
@@ -160,6 +162,8 @@ void checkLiteTopK(MetalBackend &backend, uint32_t first, uint32_t rows, uint32_
         wPtr[qh] = encodeBf16(wv);
       } else if (pattern == LitePattern::AllEqualTies) {
         wPtr[qh] = encodeBf16((h & 1u) ? -1.0f : 1.0f);
+      } else if (pattern == LitePattern::NegativeInfinity) {
+        wPtr[qh] = encodeBf16(-1.0f);
       } else {
         const float wv = (int(rng() % 9u) - 3) * 0.5f;
         wPtr[qh] = encodeBf16(wv == 0.0f ? 0.5f : wv);
@@ -167,7 +171,7 @@ void checkLiteTopK(MetalBackend &backend, uint32_t first, uint32_t rows, uint32_
       for (uint32_t c = 0; c < SPARSE_INDEX_WIDTH; ++c) {
         if (pattern == LitePattern::AllEqualTies) {
           qPtr[uint64_t{qh} * SPARSE_INDEX_WIDTH + c] = static_cast<int8_t>((c & 1u) ? 4 : -4);
-        } else if (pattern == LitePattern::ClusteredPeaks) {
+        } else if (pattern == LitePattern::ClusteredPeaks || pattern == LitePattern::NegativeInfinity) {
           qPtr[uint64_t{qh} * SPARSE_INDEX_WIDTH + c] = static_cast<int8_t>(c == 0u ? 127 : 0);
         } else {
           qPtr[uint64_t{qh} * SPARSE_INDEX_WIDTH + c] = static_cast<int8_t>(int(rng() % 255u) - 127);
@@ -183,6 +187,9 @@ void checkLiteTopK(MetalBackend &backend, uint32_t first, uint32_t rows, uint32_
     if (pattern == LitePattern::AllEqualTies) {
       // Alternate +0.0f and -0.0f key scales so every score ties at signed zero.
       ksPtr[slot] = static_cast<__fp16>((pos & 1u) ? -0.0f : 0.0f);
+      std::fill(dst, dst + SPARSE_INDEX_WIDTH, int8_t{1});
+    } else if (pattern == LitePattern::NegativeInfinity) {
+      ksPtr[slot] = std::numeric_limits<float>::infinity();
       std::fill(dst, dst + SPARSE_INDEX_WIDTH, int8_t{1});
     } else if (pattern == LitePattern::ClusteredPeaks) {
       // Concentrate high scores into a narrow early cluster to stress stratification.
@@ -207,11 +214,20 @@ void checkLiteTopK(MetalBackend &backend, uint32_t first, uint32_t rows, uint32_
     CommandGraph graph;
     SparseSelect::addLiteTopK(backend, graph, qCodes, keys, keyScales, weights, qScales, pages, fallbackScores,
                               litePos, liteScratch, {first, rows, stride, topK, slotBias, fallbackCap});
+    const auto &filter = graph.dispatches()[2];
+    require(filter.pipelineName == "sparse_lite_score_filter" &&
+                filter.threadgroups.x == (first + rows + 127u) / 128u,
+            "LiteTopK must filter two 64-key tiles per group");
     static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
   }
 
   const auto fbCount = static_cast<const splash::ops::SparseLiteMetadata *>(liteScratch.contents())->fallbackCount;
   if (expectFallback) require(fbCount > 0u, "expected LiteTopK fallback to trigger on overflow/tie case");
+  if (pattern == LitePattern::NegativeInfinity || pattern == LitePattern::AllEqualTies) {
+    const auto &meta = *static_cast<const splash::ops::SparseLiteMetadata *>(liteScratch.contents());
+    for (uint32_t r = 0; r < rows; ++r)
+      require(meta.counts[r] == first + r + 1u, "threshold dropped a tie or admitted a future position");
+  }
 
   // Run baseline score_i8_64 + SparseSelect::add in 64-row chunks (exact reference).
   {
@@ -301,6 +317,10 @@ int main(int argc, char **argv) {
     checkLiteTopK(backend, 16384u, 20u, 2048u, 16u, 0u, true, LitePattern::AllEqualTies, 707u, true);
     // 1M-key all-equal ties triggering overflow fallback + bitmap exact selection.
     checkLiteTopK(backend, 1048560u, 16u, 2048u, 16u, 0u, false, LitePattern::AllEqualTies, 808u, true);
+    // Four-row matmul tails in the final sample group and a full 16-wave fallback.
+    checkLiteTopK(backend, 8224u, 65u, 2048u, 16u, 1u, true, LitePattern::NegativeInfinity, 909u);
+    checkLiteTopK(backend, 16384u, 256u, 2048u, 16u, 0u, true, LitePattern::AllEqualTies, 1010u, true);
+    checkLiteTopK(backend, 8100u, 256u, 2048u, 16u, 1u, true, LitePattern::Random, 1111u);
     std::cout << "sparse selection passed\n";
     return 0;
   } catch (const std::exception &error) {

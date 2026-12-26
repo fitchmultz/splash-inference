@@ -742,7 +742,8 @@ def parse_args(argv=None):
             "connect an installed agent; both reach the server on loopback, which\n"
             "the default --host and 0.0.0.0 include. The startup summary and\n"
             "/status report the effective context limit; a client may impose a\n"
-            "smaller one. Keep this terminal open; Ctrl+C stops serving."
+            "smaller one. Check instance.weights in /status for the --weights mode.\n"
+            "Keep this terminal open; Ctrl+C stops serving."
         ),
         allow_abbrev=False,
     )

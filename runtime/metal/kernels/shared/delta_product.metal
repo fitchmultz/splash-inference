@@ -180,35 +180,25 @@ kernel void delta_conv_carry_qkv(device const bfloat *packed [[buffer(0)]],
     column = (group - kQHeads - kKHeads) * GDP_VALUE + tid;
     q_scale = 0.0f;
   }
-  bfloat carry[GDP_TAPS - 1];
+  bfloat3 carry;
   for (uint j = 0; j < GDP_TAPS - 1; ++j)
     carry[j] = history[(p.read_slot * (GDP_TAPS - 1) + j) * width + column];
-  float w[GDP_TAPS];
-  for (uint j = 0; j < GDP_TAPS; ++j) w[j] = float(weights[column * GDP_TAPS + j]);
-  bfloat in_rows[8];
-  for (uint t = 0; t < p.rows; ++t)
-    in_rows[t] = packed[ulong(t) * GDP_PACKED_WIDTH + input_offset + column];
-
+  const float4 w = float4(reinterpret_cast<device const bfloat4 *>(weights)[column]);
   threadgroup float partial[GDP_KEY / 32];
   for (uint t = 0; t < p.rows; ++t) {
-    float sum = 0.0f;
-    for (uint j = 0; j < GDP_TAPS; ++j) {
-      const uint row = t + j;
-      const float val = row < GDP_TAPS - 1 ? float(carry[row]) : float(in_rows[row - (GDP_TAPS - 1)]);
-      sum += val * w[j];
-    }
+    const bfloat next = packed[ulong(t) * GDP_PACKED_WIDTH + input_offset + column];
+    const float3 c = float3(carry);
+    const float sum = c.x * w.x + c.y * w.y + c.z * w.z + float(next) * w.w;
     float value = float(bfloat(sum / (1.0f + exp(-sum))));
     if (q_scale != 0.0f) {
       value = delta_normalize(value, q_scale, partial, lane, sg);
     }
     out[ulong(t) * width + column] = value;
-  }
-  for (uint slot = 0; slot < p.snapshots; ++slot) {
-    const uint end = p.rows - p.snapshots + 1 + slot;
-    for (uint j = 0; j < GDP_TAPS - 1; ++j) {
-      const uint row = end + j;
-      history[(slot * (GDP_TAPS - 1) + j) * width + column] =
-          row < GDP_TAPS - 1 ? carry[row] : in_rows[row - (GDP_TAPS - 1)];
+    carry = bfloat3(carry.yz, next);
+    if (t >= p.rows - p.snapshots) {
+      const uint slot = t - (p.rows - p.snapshots);
+      for (uint j = 0; j < GDP_TAPS - 1; ++j)
+        history[(slot * (GDP_TAPS - 1) + j) * width + column] = carry[j];
     }
   }
 }
@@ -366,6 +356,179 @@ kernel void delta_product(device const float4 *query [[buffer(0)]],
         state[dst + 2] = m2;
         state[dst + 3] = m3;
       }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+// Keep the overlapping taps and weights in their original BF16 precision
+// across four-token windows. Only the last window may need padding.
+struct DeltaWindow {
+  bfloat4 w;
+  bfloat3 taps;
+};
+
+inline DeltaWindow delta_window(device const bfloat *history, device const bfloat4 *weights,
+                                uint width, uint slot, uint col) {
+  history += slot * (GDP_TAPS - 1u) * width + col;
+  return {weights[col], bfloat3(history[0], history[width], history[2 * width])};
+}
+
+inline float4 delta_convolve(thread DeltaWindow &window, device const bfloat *packed, uint count) {
+  const float4 w = float4(window.w);
+  float4 y;
+#pragma unroll
+  for (uint t = 0; t < kDeltaBlock; ++t) {
+    const bfloat next = packed[ulong(min(t, count - 1u)) * GDP_PACKED_WIDTH];
+    const float3 x = float3(window.taps);
+    const float sum = x.x * w.x + x.y * w.y + x.z * w.z + float(next) * w.w;
+    y[t] = float(bfloat(sum / (1.0f + exp(-sum))));
+    window.taps = bfloat3(window.taps.yz, next);
+  }
+  return y;
+}
+
+// Each half SIMD group owns one value row, with eight keys per lane.
+struct DeltaTile {
+  alignas(16) float x[4 * GDP_KEY];
+  float v[GDP_STEPS][GDP_A3_ROWS];
+  float beta[GDP_STEPS];
+  float decay;
+  float g10, g20, g21, g30, g31, g32;
+};
+
+inline float4 delta_reduce(float4 sum) {
+  sum += simd_shuffle_xor(sum, 1);
+  sum += simd_shuffle_xor(sum, 2);
+  sum += simd_shuffle_xor(sum, 4);
+  return sum + simd_shuffle_xor(sum, 8);
+}
+
+kernel void delta_product_a3(device const bfloat *packed [[buffer(0)]],
+                             device const bfloat *hist_q [[buffer(1)]],
+                             device const bfloat *hist_k [[buffer(2)]],
+                             device const bfloat *hist_v [[buffer(3)]],
+                             device const bfloat4 *w_q [[buffer(4)]],
+                             device const bfloat4 *w_k [[buffer(5)]],
+                             device const bfloat4 *w_v [[buffer(6)]],
+                             device const bfloat *log_a [[buffer(7)]],
+                             device const bfloat *bias [[buffer(8)]],
+                             device float4 *state [[buffer(9)]],
+                             device float *out [[buffer(10)]],
+                             device const DeltaConvParams &params [[buffer(11)]],
+                             uint group [[threadgroup_position_in_grid]],
+                             uint lane [[thread_index_in_simdgroup]],
+                             uint sg [[simdgroup_index_in_threadgroup]],
+                             uint tid [[thread_index_in_threadgroup]]) {
+  static_assert(kDeltaBlock == 4);
+  threadgroup DeltaTile block[kDeltaBlock];
+  const DeltaConvParams p = params;
+  constexpr uint groups = GDP_VALUE / GDP_A3_ROWS, stride = GDP_KEY / 4u;
+  static_assert(GDP_A3_ROWS == 8 && GDP_KEY == 128);
+  const uint head = group / groups, v_base = group % groups * GDP_A3_ROWS;
+  const uint k_lane = lane & 15u, v_local = sg * 2u + (lane >> 4);
+  const uint v = head * GDP_VALUE + v_base + v_local;
+  const uint state_quad = v * stride + k_lane * 2u;
+  constexpr uint state_quads = GDP_OUTPUT * stride;
+  device const float4 *initial = state + ulong(p.read_slot) * state_quads + state_quad;
+  float4 a0 = initial[0], a1 = initial[1];
+  // One SIMD group per key or query, four columns per lane.
+  const bool query = sg == GDP_STEPS;
+  const uint width = query ? GDP_Q : GDP_K;
+  const uint col = (query ? head : head * GDP_STEPS + sg) * GDP_KEY + lane;
+  const uint packed_col = (query ? GDP_PACKED_Q_OFFSET : GDP_PACKED_K_OFFSET) + col;
+  DeltaWindow qk[4];
+#pragma unroll
+  for (uint i = 0; i < 4; ++i)
+    qk[i] = delta_window(query ? hist_q : hist_k, query ? w_q : w_k, width, p.read_slot, col + i * 32u);
+  const uint v_col = (head * GDP_STEPS + tid / GDP_A3_ROWS) * GDP_VALUE + v_base + tid % GDP_A3_ROWS;
+  DeltaWindow val;
+  if (tid < GDP_STEPS * GDP_A3_ROWS) val = delta_window(hist_v, w_v, GDP_V, p.read_slot, v_col);
+  const float decay_scale = -exp(float(log_a[head])), b_head = float(bias[head]);
+  const uint snap_start = p.rows - p.snapshots;
+  for (uint start = 0; start < p.rows; start += kDeltaBlock) {
+    const uint count = min(kDeltaBlock, p.rows - start);
+    device const bfloat *rows = packed + ulong(start) * GDP_PACKED_WIDTH;
+    if (tid < GDP_STEPS * GDP_A3_ROWS) {
+      const float4 value = delta_convolve(val, rows + GDP_PACKED_V_OFFSET + v_col, count);
+#pragma unroll
+      for (uint i = 0; i < 4; ++i) block[i].v[tid / GDP_A3_ROWS][tid % GDP_A3_ROWS] = value[i];
+    }
+    float4 y[4];
+#pragma unroll
+    for (uint i = 0; i < 4; ++i) y[i] = delta_convolve(qk[i], rows + packed_col + i * 32u, count);
+    const float4 norm = simd_sum(y[0] * y[0]) + simd_sum(y[1] * y[1]) +
+                        simd_sum(y[2] * y[2]) + simd_sum(y[3] * y[3]);
+    const float4 scale = (query ? p.query_scale : 1.0f) * rsqrt(norm + 1e-6f);
+#pragma unroll
+    for (uint t = 0; t < 4; ++t) {
+#pragma unroll
+      for (uint i = 0; i < 4; ++i) block[t].x[sg * GDP_KEY + lane + i * 32u] = y[i][t] * scale[t];
+    }
+    if (tid < count * GDP_STEPS) {
+      const uint i = tid / GDP_STEPS;
+      device const bfloat *row = packed + ulong(start + i) * GDP_PACKED_WIDTH;
+      const float s = float(row[GDP_PACKED_BETA_OFFSET + head * GDP_STEPS + tid % GDP_STEPS]);
+      block[i].beta[tid % GDP_STEPS] = 1.0f / (1.0f + exp(-s));
+    }
+    if (tid < count) {
+      const float dt = float(packed[ulong(start + tid) * GDP_PACKED_WIDTH + GDP_PACKED_DECAY_OFFSET + head]) + b_head;
+      block[tid].decay =
+          exp(decay_scale * (max(dt, 0.0f) + (abs(dt) > 10.0f ? exp(-abs(dt)) : log(1.0f + exp(-abs(dt))))));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Each SIMD group supplies all key/key and query/key products for one token.
+    threadgroup DeltaTile &mine = block[sg];
+    auto gram = [&](uint a, uint b) {
+      const float4 x = reinterpret_cast<threadgroup float4 *>(mine.x + a * GDP_KEY)[lane];
+      const float4 y = reinterpret_cast<threadgroup float4 *>(mine.x + b * GDP_KEY)[lane];
+      return simd_sum(dot(x, y));
+    };
+    const float g10 = gram(1, 0), g20 = gram(2, 0), g21 = gram(2, 1);
+    const float g30 = gram(3, 0), g31 = gram(3, 1), g32 = gram(3, 2);
+    if (!lane) {
+      mine.g10 = g10;
+      mine.g20 = g20;
+      mine.g21 = g21;
+      mine.g30 = g30;
+      mine.g31 = g31;
+      mine.g32 = g32;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // All four predictions read the same decayed state. The Gram terms
+    // account for the updates without waiting for the state writes.
+    for (uint ts = 0; ts < count; ++ts) {
+      threadgroup DeltaTile &tile = block[ts];
+      const uint t = start + ts;
+      const threadgroup float4 *x = reinterpret_cast<threadgroup float4 *>(tile.x) + k_lane * 2u;
+      a0 *= tile.decay;
+      a1 *= tile.decay;
+      float4 pred;
+#pragma clang loop unroll(disable)
+      for (uint j = 0; j < 4; ++j) {
+        const threadgroup float4 *z = x + j * stride;
+        pred[j] = dot(z[0], a0) + dot(z[1], a1);
+      }
+      pred = delta_reduce(pred);
+      const float u0 = tile.beta[0] * (tile.v[0][v_local] - pred[0]);
+      const float u1 = tile.beta[1] * (tile.v[1][v_local] - fma(u0, tile.g10, pred[1]));
+      const float u2 = tile.beta[2] * (tile.v[2][v_local] - fma(u1, tile.g21, fma(u0, tile.g20, pred[2])));
+      const float result = fma(u2, tile.g32, fma(u1, tile.g31, fma(u0, tile.g30, pred[3])));
+      const float3 u = float3(u0, u1, u2);
+#pragma clang loop unroll(disable)
+      for (uint i = 0; i < 3; ++i) {
+        const float4 scale = float4(u[i]);
+        a0 = fma(x[i * stride], scale, a0);
+        a1 = fma(x[i * stride + 1], scale, a1);
+      }
+      if (t >= snap_start) {
+        const ulong dst = ulong(t - snap_start) * state_quads + state_quad;
+        state[dst] = a0;
+        state[dst + 1] = a1;
+      }
+      if (!k_lane) out[ulong(t) * GDP_OUTPUT + v] = result;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
@@ -538,7 +701,7 @@ kernel void delta_conv_carry_qkv_batch(device const bfloat *packed [[buffer(0)]]
                                        device float *out_q [[buffer(4)]],
                                        device float *out_k [[buffer(5)]],
                                        device float *out_v [[buffer(6)]],
-                                       constant DeltaBatchConvParams &p [[buffer(7)]],
+                                       constant DeltaBatchParams &p [[buffer(7)]],
                                        constant ulong *hist_addrs [[buffer(8)]],
                                        uint2 group [[threadgroup_position_in_grid]],
                                        uint tid [[thread_index_in_threadgroup]],
@@ -574,21 +737,21 @@ kernel void delta_conv_carry_qkv_batch(device const bfloat *packed [[buffer(0)]]
     column = (group.x - kQHeads - kKHeads) * GDP_VALUE + tid;
     q_scale = 0.0f;
   }
-  bfloat carry[GDP_TAPS - 1];
+  // Each thread addresses only its own column, even for nonconsecutive taps.
+  threadgroup bfloat taps[GDP_TAPS - 1 + GDP_MAX_BATCH_ROWS][GDP_KEY];
   for (uint j = 0; j < GDP_TAPS - 1; ++j)
-    carry[j] = history[(lm.read_slot * (GDP_TAPS - 1) + j) * width + column];
+    taps[j][tid] = history[(lm.read_slot * (GDP_TAPS - 1) + j) * width + column];
   float w[GDP_TAPS];
   for (uint j = 0; j < GDP_TAPS; ++j) w[j] = float(weights[column * GDP_TAPS + j]);
-  bfloat in_rows[8];
   for (uint t = 0; t < lm.rows; ++t)
-    in_rows[t] = packed[ulong(lm.row_offset + t) * GDP_PACKED_WIDTH + input_offset + column];
+    taps[GDP_TAPS - 1 + t][tid] = packed[ulong(lm.row_offset + t) * GDP_PACKED_WIDTH + input_offset + column];
 
   threadgroup float partial[GDP_KEY / 32];
   for (uint t = 0; t < lm.rows; ++t) {
     float sum = 0.0f;
     for (uint j = 0; j < GDP_TAPS; ++j) {
-      const uint row = t + j;
-      const float val = row < GDP_TAPS - 1 ? float(carry[row]) : float(in_rows[row - (GDP_TAPS - 1)]);
+      const uint row = p.taps[l][t][j];
+      const float val = float(taps[row][tid]);
       sum += val * w[j];
     }
     float value = float(bfloat(sum / (1.0f + exp(-sum))));
@@ -598,17 +761,16 @@ kernel void delta_conv_carry_qkv_batch(device const bfloat *packed [[buffer(0)]]
     out[ulong(lm.row_offset + t) * width + column] = value;
   }
   for (uint slot = 0; slot < lm.snapshots; ++slot) {
-    const uint end = lm.rows - lm.snapshots + 1 + slot;
+    const uint t = lm.rows - lm.snapshots + slot;
     for (uint j = 0; j < GDP_TAPS - 1; ++j) {
-      const uint row = end + j;
-      history[(slot * (GDP_TAPS - 1) + j) * width + column] =
-          row < GDP_TAPS - 1 ? carry[row] : in_rows[row - (GDP_TAPS - 1)];
+      const uint row = p.taps[l][t][j + 1];
+      history[(slot * (GDP_TAPS - 1) + j) * width + column] = taps[row][tid];
     }
   }
 }
 
-// Batched multi-lane fused GDP recurrence + SiLU gate + RMSNorm across all
-// active lanes (grid = {GDP_HEADS, activeLanes, 1}) — fills all 40 cores.
+// Each head/lane walks physical rows in parent order. Every state element
+// is read and written by the same thread, including across a branch.
 kernel void delta_product_gate_batch(device const float4 *query [[buffer(0)]],
                                      device const float4 *key [[buffer(1)]],
                                      device const float *value [[buffer(2)]],
@@ -617,7 +779,7 @@ kernel void delta_product_gate_batch(device const float4 *query [[buffer(0)]],
                                      device const bfloat *bias [[buffer(5)]],
                                      device const bfloat *norm_w [[buffer(6)]],
                                      device bfloat *out [[buffer(7)]],
-                                     constant DeltaBatchScanParams &p [[buffer(8)]],
+                                     constant DeltaBatchParams &p [[buffer(8)]],
                                      constant ulong *mem_addrs [[buffer(9)]],
                                      uint2 group [[threadgroup_position_in_grid]],
                                      uint tid [[thread_index_in_threadgroup]],
@@ -625,10 +787,8 @@ kernel void delta_product_gate_batch(device const float4 *query [[buffer(0)]],
                                      uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup DeltaFusedStage stage;
   const uint head = group.x;
-  const uint l = group.y;
-  if (l >= p.lanes) return;
-  const DeltaLaneMeta lm = p.lane[l];
-  device float4 *state = reinterpret_cast<device float4 *>(mem_addrs[l]);
+  const DeltaLaneMeta lm = p.lane[group.y];
+  device float4 *state = reinterpret_cast<device float4 *>(mem_addrs[group.y]);
 
   constexpr uint kStateQuads = GDP_OUTPUT * GDP_KEY / 4;
   const uint v = sg * 8 + (lane >> 2);
@@ -691,6 +851,14 @@ kernel void delta_product_gate_batch(device const float4 *query [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint t = 0; t < count; ++t) {
+      const uint abs_t = start + t;
+      const uint tap = p.taps[group.y][abs_t][GDP_TAPS - 2u];
+      if (abs_t && tap != abs_t + GDP_TAPS - 2u) {
+        const uint parent = tap - (GDP_TAPS - 1u);
+        const ulong src = ulong(parent) * kStateQuads + state_quad;
+        m0 = state[src + 0]; m1 = state[src + 1]; m2 = state[src + 2]; m3 = state[src + 3];
+        m4 = state[src + 4]; m5 = state[src + 5]; m6 = state[src + 6]; m7 = state[src + 7];
+      }
       const float d = stage.decay[t];
       m0 *= d; m1 *= d; m2 *= d; m3 *= d;
       m4 *= d; m5 *= d; m6 *= d; m7 *= d;
@@ -714,7 +882,6 @@ kernel void delta_product_gate_batch(device const float4 *query [[buffer(0)]],
                   (dot(qp[4], m4) + dot(qp[5], m5)) + (dot(qp[6], m6) + dot(qp[7], m7));
       res += simd_shuffle_xor(res, 1);
       res += simd_shuffle_xor(res, 2);
-      const uint abs_t = start + t;
       const uint batch_t = lm.row_offset + abs_t;
       float gated = 0.0f;
       if (!k_lane) {

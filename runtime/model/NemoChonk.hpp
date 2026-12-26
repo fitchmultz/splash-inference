@@ -5,9 +5,12 @@
 #include "model/ElasticPool.hpp"
 #include "model/ExpertStoreStats.hpp"
 #include "model/GgufImage.hpp"
+#include "model/VerifyBudget.hpp"
 #include "model/WeightSource.hpp"
+#include "ops/HybridText.hpp"
 #include "ops/PagedKv.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bitset>
 #include <cstdint>
@@ -32,6 +35,7 @@ struct NemoDraftOptions final {
   float filterCutoffOffset = 0.0f;
   bool gpuFilterLogits = false;
   float minP = 0.0f;
+  MtpTree tree{};
 };
 
 struct NemoFilteredLogits final {
@@ -46,12 +50,26 @@ struct NemoProposalDist final {
   uint32_t token = 0;
   std::span<const uint32_t> candidates;
   std::span<const float> probs;
+
+  struct Entry {
+    uint32_t id;
+    double prob;
+  };
+  // Accept the sampled token or replace the normalized target with (p - q)+, renormalized.
+  [[nodiscard]] bool acceptOrResidual(std::vector<Entry> &target, double uniform) const;
+  // All spans are lane-local. Tokens follow physical rows, the lattice follows depth.
+  static NemoProposalDist dflash(uint32_t row, const MtpTree &tree, std::span<const uint32_t> tokens,
+                                 std::span<const uint32_t> candidates, std::span<const float> unary,
+                                 std::span<const float> edges, float invTemperature, std::span<float> probabilities);
 };
 
+using NemoTrunk = ops::TextMatrix::Encoding;
+
 struct NemoLayout final {
-  bool q8Trunk = false;
+  NemoTrunk trunk = NemoTrunk::Bf16;
   bool hasPredictor = true;
   bool int8Activations = false;
+  bool hasNativeQ8 = false;
 };
 
 struct NemoExpertStreaming final {
@@ -71,6 +89,24 @@ struct NemoLaneSubmit final {
   uint32_t proposals = 0;
   NemoDraftOptions options = {};
   uint32_t externalProposals = 0;
+  uint64_t requestId = 0;
+  uint64_t pageTableRevision = 0;
+  uint32_t pageTableFirstChanged = 0;
+
+  [[nodiscard]] uint32_t passes() const { return options.tree.count ? options.tree.passes() : proposals; }
+};
+
+// A lane uploads only pages its current command can touch, not all pages
+// reserved for the request. Even an unchanged revision can grow that prefix.
+struct NemoPageTableBinding final {
+  uint64_t requestId = 0, revision = 0;
+  size_t count = 0;
+
+  [[nodiscard]] size_t unchanged(const NemoLaneSubmit &item, size_t needed) const noexcept {
+    if (!revision || !item.pageTableRevision || item.requestId != requestId || needed < count) return 0;
+    if (item.pageTableRevision == revision) return count;
+    return item.pageTableRevision == revision + 1 ? std::min<size_t>(count, item.pageTableFirstChanged) : 0;
+  }
 };
 
 // Resident causal text model supporting up to NemoChonk::maximumLanes
@@ -106,7 +142,7 @@ public:
                                 uint64_t expertMemoryBytes = 0, bool externalDraft = false, uint32_t imagePatches = 0);
   static std::vector<uint32_t> dflashPrefillWarmupRows(const DeviceCapabilities &device, uint32_t maxRows);
   NemoChonk(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context, uint32_t chunk,
-            uint32_t imagePatches = 0, uint32_t lanes = 1, bool quantizeTrunk = false,
+            uint32_t imagePatches = 0, uint32_t lanes = 1, NemoTrunk trunk = NemoTrunk::Bf16,
             NemoExpertStreaming expertStreaming = {},
             std::optional<std::filesystem::path> draftDirectory = std::nullopt, uint32_t prefillChunks = 1,
             bool int8Activations = false);
@@ -122,6 +158,7 @@ public:
   [[nodiscard]] bool streamsExperts() const noexcept;
   [[nodiscard]] bool hasPredictor() const noexcept;
   [[nodiscard]] bool hasExternalDraft() const noexcept;
+  [[nodiscard]] static bool dflashTreesEnabled() noexcept;
   [[nodiscard]] uint32_t maxProposals() const noexcept;
   uint64_t visionArenaBytes() const noexcept;
   [[nodiscard]] uint32_t lanes() const noexcept;
@@ -147,11 +184,13 @@ public:
                                                  Phase phase);
   [[nodiscard]] uint32_t proposal(uint32_t index, uint32_t lane = 0) const;
   [[nodiscard]] uint32_t dflashProposalCount(uint32_t lane = 0) const;
+  // Zero-based physical proposal for DFlash, zero-based predictor pass for MTP.
   [[nodiscard]] NemoProposalDist proposalDist(uint32_t index, uint32_t lane = 0) const;
   [[nodiscard]] uint32_t verifiedArgmax(uint32_t index, uint32_t lane = 0) const;
   [[nodiscard]] std::span<const float> verifiedLogits(uint32_t index, uint32_t lane = 0) const;
   [[nodiscard]] std::optional<NemoFilteredLogits> verifiedFiltered(uint32_t index, uint32_t lane = 0) const;
-  void commit(uint32_t acceptedProposals, uint32_t lane = 0, bool copyLogits = true);
+  // The terminal row equals the number of accepted proposals only on chains.
+  void commit(uint32_t terminal, uint32_t lane = 0, bool copyLogits = true);
   void finishStep(uint32_t lane = 0, bool copyLogits = true);
   [[nodiscard]] std::span<const float> logits(uint32_t lane = 0) const;
   static uint64_t pageBytes(NemoLayout layout = {});

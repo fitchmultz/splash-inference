@@ -904,6 +904,15 @@ kernel void sparse_quantize_fp8(device const bfloat *input [[buffer(0)]], device
   if (!tid) scales[ulong(slot) * (p.score_stride / 128u) + (col / 128u)] = uchar(scale_exp);
 }
 
+// Index selection and its tie breaks stay in logical position order. Only
+// the final load/store resolves a private ancestor to its physical row.
+inline uint sparse_slot(device const uint *pages, uint pos, uint bias, SparseSuffix suffix) {
+  if (!suffix.ancestors || pos < suffix.first) return sparse_address(pages, pos + bias);
+  uint path = suffix.ancestors;
+  for (uint i = suffix.first; i < pos; ++i) path &= path - 1u;
+  return suffix.base + ctz(path);
+}
+
 // Batched multi-lane FP8 quantization into per-lane paged KV/index caches.
 kernel void sparse_quantize_fp8_batch(device const bfloat *input [[buffer(0)]], device uchar *output [[buffer(1)]],
                                       device uchar *scales [[buffer(2)]],
@@ -923,7 +932,7 @@ kernel void sparse_quantize_fp8_batch(device const bfloat *input [[buffer(0)]], 
   const uint col = i % p.score_stride;
   const SparseRowMeta rm = p.row[row];
   device const uint *pages = reinterpret_cast<device const uint *>(page_tables[rm.page_table]);
-  const uint slot = sparse_address(pages, rm.position + p.slot_bias);
+  const uint slot = sparse_slot(pages, rm.position, p.slot_bias, rm.suffix);
   output[ulong(slot) * p.score_stride + col] = encode_fp8_e4m3(value / scale);
   if (!tid) scales[ulong(slot) * (p.score_stride / 128u) + (col / 128u)] = uchar(scale_exp);
 }
@@ -973,7 +982,7 @@ kernel void sparse_quantize_q8_batch(device const bfloat *input [[buffer(0)]], d
   const uint col = i % p.score_stride;
   const SparseRowMeta rm = p.row[row];
   device const uint *pages = reinterpret_cast<device const uint *>(page_tables[rm.page_table]);
-  const uint slot = sparse_address(pages, rm.position + p.slot_bias);
+  const uint slot = sparse_slot(pages, rm.position, p.slot_bias, rm.suffix);
   output[ulong(slot) * p.score_stride + col] = char(clamp(int(rint(value * inv)), -127, 127));
   if (!tid) scales[ulong(slot) * (p.score_stride / 128u) + (col / 128u)] = scale_h;
 }
@@ -1031,7 +1040,7 @@ kernel void quantize_index_k_batch(device const bfloat4 *input [[buffer(0)]], de
                                    uint lane [[thread_index_in_simdgroup]]) {
   const SparseRowMeta rm = p.row[row];
   device const uint *pages = reinterpret_cast<device const uint *>(page_tables[rm.page_table]);
-  const uint slot = sparse_address(pages, rm.position + p.slot_bias);
+  const uint slot = sparse_slot(pages, rm.position, p.slot_bias, rm.suffix);
   quantize_index(float4(input[rm.src_row * 32 + lane]), keys, scales, slot, lane);
 }
 
@@ -1040,7 +1049,7 @@ template <class Scale>
 __attribute__((always_inline)) inline void
 sparse_score_row(device const bfloat *queries, device const uchar *keys, device const Scale *key_scales,
                  device const bfloat *weights, device float *scores, device const uint *pages,
-                 uint key0, uint end, uint slot_bias, uint lane, uint sg) {
+                 uint key0, uint end, uint slot_bias, uint lane, uint sg, SparseSuffix suffix = {}) {
   if (key0 >= end) return;
   const uint block_keys = min(32u, end - key0);
   constexpr float kInvSqrt = 1.0f / 22.627416997969522f;
@@ -1056,7 +1065,7 @@ sparse_score_row(device const bfloat *queries, device const uchar *keys, device 
   for (uint j = 0; j < 8; ++j) {
     const uint k_local = sg * 8 + j;
     if (k_local >= block_keys) break;
-    const uint slot = sparse_address(pages, key0 + k_local + slot_bias);
+    const uint slot = sparse_slot(pages, key0 + k_local, slot_bias, suffix);
     const uint packed = reinterpret_cast<device const uint *>(keys + ulong(slot) * SPARSE_INDEX_WIDTH)[lane];
     float4 kv;
     if constexpr (is_same_v<Scale, half>)
@@ -1115,7 +1124,7 @@ kernel void sparse_token_scores_batch(device const bfloat *queries [[buffer(0)]]
   const uint key = group.x * 32 + lane;
   if (!sg && key > rm.position && key < p.score_stride) row[key] = -INFINITY;
   sparse_score_row(queries + head * SPARSE_INDEX_WIDTH, keys, key_scales, weights + head, row, pages,
-                   group.x * 32, rm.position + 1, p.slot_bias, lane, sg);
+                   group.x * 32, rm.position + 1, p.slot_bias, lane, sg, rm.suffix);
 }
 
 template <class Scale>
@@ -1193,12 +1202,8 @@ inline void sparse_score_tile(device const bfloat *queries, device const uchar *
   op.run(q_t, k_t, acc);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-#pragma unroll
-  for (ushort i = 0; i < acc.get_capacity(); ++i) {
-    if (!acc.is_valid_element(i)) continue;
-    const auto idx = acc.get_multidimensional_index(i);
-    tile.prod[idx[1] * 64 + idx[0]] = acc[i];
-  }
+  auto products = tensor(tile.prod, extents<int, 64, 16>{});
+  acc.store(products);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   constexpr float kInvSqrt = 1.0f / 22.627416997969522f;
@@ -1338,12 +1343,8 @@ kernel void sparse_token_scores_prefill(device bfloat *queries [[buffer(0)]],
   op.run(q_t, k_t, acc);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-#pragma unroll
-  for (ushort i = 0; i < acc.get_capacity(); ++i) {
-    if (!acc.is_valid_element(i)) continue;
-    const auto idx = acc.get_multidimensional_index(i);
-    tile.prod[idx[1] * 64 + idx[0]] = acc[i];
-  }
+  auto products = tensor(tile.prod, extents<int, 64, 64>{});
+  acc.store(products);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   for (uint i = tid; i < 16 * 64; i += 128) {
@@ -1413,12 +1414,8 @@ kernel void score_i8_64(device int8_t *queries [[buffer(0)]], device const uint4
   op.run(q, k, acc);
   // All SIMD groups must finish reading K before the union holds products.
   threadgroup_barrier(mem_flags::mem_threadgroup);
-#pragma unroll
-  for (ushort i = 0; i < acc.get_capacity(); ++i) {
-    if (!acc.is_valid_element(i)) continue;
-    const auto xy = acc.get_multidimensional_index(i);
-    tile.prod[xy[1] * 64 + xy[0]] = acc[i];
-  }
+  auto products = tensor(tile.prod, extents<int, 64, 64>{});
+  acc.store(products);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   if (pos >= end) return;
@@ -1458,8 +1455,7 @@ inline float sparse_i8_score(int d0, int d1, int d2, int d3, float4 w, float key
   return sum * key_scale;
 }
 
-// Two threads load one key and one of them loads its scale. No other
-// threadgroup storage is needed for either LiteTopK matmul pass.
+// Two threads load one key and one of them loads its scale.
 struct SparseLiteScoreTile {
   alignas(16) int8_t k[SPARSE_LITETOPK_TILE_KEYS * SPARSE_INDEX_WIDTH];
   float scales[SPARSE_LITETOPK_TILE_KEYS];
@@ -1477,14 +1473,12 @@ inline void sparse_lite_load(threadgroup SparseLiteScoreTile &tile, device const
   if (!(tid & 1u)) tile.scales[tid / 2u] = valid ? float(key_scales[slot]) : 0.0f;
 }
 
-// K x Q^T: each SIMD group owns four query rows. On Apple10/11 the
-// MatmulLaneQuads destination has one run per key: elements 4i..4i+3
-// hold all four heads of the same row, for key y + 8i. Apple9 holds
-// two pairs instead, so adjacent lanes exchange the pair each lacks.
-template <class Emit>
+// K x Q^T: four query rows per SIMD group. Each lane owns four heads
+// per key. Apple9 splits a run between adjacent lanes.
+template <class Prefetch, class Emit>
 inline void sparse_lite_rows(threadgroup SparseLiteScoreTile &tile, device int8_t *queries,
                              device const bfloat4 *weights, device const float4 *q_scales,
-                             uint first, uint end, uint sg, Emit emit) {
+                             uint first, uint end, uint sg, Prefetch prefetch, Emit emit) {
   constexpr auto desc = matmul2d_descriptor(64, 16, 128, false, true, false, matmul2d_descriptor::mode::multiply);
   matmul2d<desc, execution_simdgroup> op;
   auto k = tensor(tile.k, extents<int, 128, 64>{});
@@ -1502,14 +1496,15 @@ inline void sparse_lite_rows(threadgroup SparseLiteScoreTile &tile, device int8_
   for (uint i = 0; i < 8u; ++i) scales[i] = tile.scales[col + 8u * i];
 
   for (uint start = first + sg * 4u; start < end; start += 16u) {
-    // The last matmul still reads four complete rows. Its overlapping rows
-    // participate in SIMD operations but must neither store nor reserve.
+    // Back up the last tile if needed. Overlapping rows still participate
+    // in shuffles but never store samples or reserve candidates.
     const uint row0 = min(start, end - 4u);
     const uint row = row0 + row_in_sg;
-    const float4 w = sparse_i8_row_weights(weights[row], q_scales[row]);
     auto q = tensor(queries + row0 * SPARSE_INDEX_HEADS * SPARSE_INDEX_WIDTH, extents<int, 128, 16>{});
     op.run(k, q, acc);
-    uint score_keys[8];
+    if (start == first + sg * 4u) prefetch();
+    const float4 w = sparse_i8_row_weights(weights[row], q_scales[row]);
+    float scores[8];
 #pragma unroll
     for (ushort i = 0; i < 8; ++i) {
       const ushort e = MatmulLaneQuads::element(i, 0, 1);
@@ -1518,9 +1513,9 @@ inline void sparse_lite_rows(threadgroup SparseLiteScoreTile &tile, device int8_
         const int2 other = simd_shuffle_xor(upper ? d.xy : d.zw, 1u);
         d = upper ? int4(other, d.zw) : int4(d.xy, other);
       }
-      score_keys[i] = sparse_score_key(sparse_i8_score(d.x, d.y, d.z, d.w, w, scales[i]));
+      scores[i] = sparse_i8_score(d.x, d.y, d.z, d.w, w, scales[i]);
     }
-    emit(row0, row_in_sg, row >= start, col, score_keys);
+    emit(row0, row_in_sg, row >= start, col, scores);
   }
 }
 
@@ -1554,12 +1549,12 @@ kernel void sparse_lite_sample(device int8_t *queries [[buffer(0)]], device cons
 
   const uint first = group.y * SPARSE_LITETOPK_SAMPLE_ROWS;
   const uint end = min(first + SPARSE_LITETOPK_SAMPLE_ROWS, p.rows);
-  sparse_lite_rows(tile, queries, weights, q_scales, first, end, sg,
-                   [&](uint row0, uint r, bool live, uint col, thread const uint *scores) {
+  sparse_lite_rows(tile, queries, weights, q_scales, first, end, sg, [] {},
+                   [&](uint row0, uint r, bool live, uint col, thread const float *scores) {
     if (!live) return;
     const uint offset = (row0 + r) * SPARSE_LITETOPK_SAMPLES + sample0 + col;
 #pragma unroll
-    for (uint j = 0; j < 8u; ++j) samples[offset + 8u * j] = scores[j];
+    for (uint j = 0; j < 8u; ++j) samples[offset + 8u * j] = sparse_score_key(scores[j]);
   });
 }
 
@@ -1615,8 +1610,8 @@ kernel void sparse_lite_threshold(device const uint *samples [[buffer(0)]], devi
   if (!tid) thresholds[row] = threshold;
 }
 
-// Stage 2: one key tile per threadgroup, with independent SIMD groups
-// filtering the whole query batch directly from their matmul registers.
+// Stage 2: gather the second key tile while the first matmul is in flight.
+// The four SIMD groups filter independently until the next tile is needed.
 kernel void sparse_lite_score_filter(device int8_t *queries [[buffer(0)]], device const uint4 *keys [[buffer(1)]],
                                      device const half *key_scales [[buffer(2)]],
                                      device const bfloat4 *weights [[buffer(3)]],
@@ -1629,45 +1624,63 @@ kernel void sparse_lite_score_filter(device int8_t *queries [[buffer(0)]], devic
                                      uint tid [[thread_index_in_threadgroup]],
                                      uint lane [[thread_index_in_simdgroup]],
                                      uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup SparseLiteScoreTile tile;
-  const uint key0 = group * SPARSE_LITETOPK_TILE_KEYS;
+  static_assert(SPARSE_LITETOPK_MIN_ROWS >= 16u);
+  threadgroup SparseLiteScoreTile tiles[2];
+  const uint first = group * SPARSE_LITETOPK_FILTER_KEYS;
   const uint max_end = p.first_position + p.rows;
-  const uint key = key0 + tid / 2u;
-  const uint slot = sparse_span_slot(pages, key, max_end, p.slot_bias, lane, lane / 2u);
-  sparse_lite_load(tile, keys, key_scales, slot, tid, key < max_end);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  sparse_lite_rows(tile, queries, weights, q_scales, 0u, p.rows, sg,
-                   [&](uint row0, uint r, bool live, uint col, thread const uint *scores) {
-    const uint row = row0 + r;
-    const uint end = live ? p.first_position + row + 1u : 0u;
-    const uint threshold = thresholds[row];
-    uint mask = 0u;
+  auto load = [&](uint tile) {
+    const uint key = first + tile * SPARSE_LITETOPK_TILE_KEYS + tid / 2u;
+    const uint slot = sparse_span_slot(pages, key, max_end, p.slot_bias, lane, lane / 2u);
+    sparse_lite_load(tiles[tile], keys, key_scales, slot, tid, key < max_end);
+  };
+  load(0);
+#pragma clang loop unroll(disable)
+  for (uint tile = 0; tile < 2; ++tile) {
+    const uint key0 = first + tile * SPARSE_LITETOPK_TILE_KEYS;
+    if (key0 >= max_end) break;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const bool full_valid = key0 + SPARSE_LITETOPK_TILE_KEYS <= p.first_position;
+    auto prefetch = [&] {
+      if (tile == 0 && first + SPARSE_LITETOPK_TILE_KEYS < max_end) load(1);
+    };
+    sparse_lite_rows(tiles[tile], queries, weights, q_scales, 0u, p.rows, sg, prefetch,
+                     [&](uint row0, uint r, bool live, uint col, thread const float *scores) {
+      const uint row = row0 + r;
+      const uint end = p.first_position + row + 1u;
+      // Undo sparse_score_key once. Both zeros compare equal; key 0 is the
+      // unsampled sentinel, below even the encoding of negative infinity.
+      const uint threshold = thresholds[row];
+      const float thresh_f = threshold == 0u ? -INFINITY :
+          as_type<float>(threshold ^ ((threshold & SPARSE_ZERO_KEY) ? SPARSE_ZERO_KEY : ~0u));
+      uint mask = 0u;
 #pragma unroll
-    for (uint i = 0; i < 8u; ++i) {
-      const uint pos = key0 + col + 8u * i;
-      mask |= uint(pos < end && scores[i] >= threshold) << i;
-    }
+      for (uint i = 0; i < 8u; ++i) mask |= uint(scores[i] >= thresh_f) << i;
+      if (!full_valid) {
+        const uint valid = min(8u, (max(end, key0 + col) - (key0 + col) + 7u) / 8u);
+        mask &= (1u << valid) - 1u;
+      }
+      if (!live) mask = 0u;
 
-    // Eight lanes per row, each with eight keys: even the inclusive total
-    // is at most 64, so neither reduction carries into the next row's byte.
-    const uint shift = 8u * r;
-    const uint packed = popcount(mask) << shift;
-    const uint totals = simd_sum(packed);
-    if (!totals) return;
-    const uint prefix = simd_prefix_exclusive_sum(packed);
-    uint base = 0u;
-    if (lane < 4u) {
-      const uint count = (totals >> (8u * lane)) & 255u;
-      if (count) base = atomic_fetch_add_explicit(&counts[row0 + lane], count, memory_order_relaxed);
-    }
-    uint dst = simd_shuffle(base, ushort(r)) + ((prefix >> shift) & 255u);
+      // Eight lanes per row, each with eight keys: even the inclusive total
+      // is at most 64, so neither reduction carries into the next row's byte.
+      const uint shift = 8u * r;
+      const uint packed = popcount(mask) << shift;
+      const uint totals = simd_sum(packed);
+      if (!totals) return;
+      const uint prefix = simd_prefix_exclusive_sum(packed);
+      uint base = 0u;
+      if (lane < 4u) {
+        const uint count = (totals >> (8u * lane)) & 255u;
+        if (count) base = atomic_fetch_add_explicit(&counts[row0 + lane], count, memory_order_relaxed);
+      }
+      uint dst = simd_shuffle(base, ushort(r)) + ((prefix >> shift) & 255u);
 #pragma unroll
-    for (uint i = 0; i < 8u; ++i) {
-      if ((mask & (1u << i)) && dst < SPARSE_LITETOPK_MAX_CANDS)
-        cands[row * SPARSE_LITETOPK_MAX_CANDS + dst++] = uint2(scores[i], key0 + col + 8u * i);
-    }
-  });
+      for (uint i = 0; i < 8u; ++i) {
+        if ((mask & (1u << i)) && dst < SPARSE_LITETOPK_MAX_CANDS)
+          cands[row * SPARSE_LITETOPK_MAX_CANDS + dst++] = uint2(sparse_score_key(scores[i]), key0 + col + 8u * i);
+      }
+    });
+  }
 }
 
 // LiteTopK Stage 3: Exact in-TG radix Top-K selection with earliest-position
@@ -1788,6 +1801,7 @@ kernel void sparse_lite_fallback_plan(device const uint *fallback_count [[buffer
                                       constant SparseLiteParams &p [[buffer(2)]],
                                       uint lane [[thread_index_in_simdgroup]]) {
   static_assert(sizeof(SparseLiteFallbackWave) == 56u);
+  static_assert(SPARSE_LITETOPK_MAX_WAVES <= 32u);
   const uint num_waves = (p.rows + p.fallback_cap - 1u) / p.fallback_cap;
   if (lane >= num_waves) return;
   const uint total_fb = min(fallback_count[0], p.rows);
@@ -1903,6 +1917,21 @@ kernel void sparse_layer_norm(device const bfloat *input [[buffer(0)]], device c
   }
 }
 
+inline void sparse_gather_q8(threadgroup bfloat *kv, threadgroup const uint *slots,
+                             device const uchar *src, device const half *scales,
+                             uint block_keys, uint half_d, uint tid) {
+  for (uint i = tid; i < 32u * 8u; i += 128u) {
+    const uint key = i >> 3;
+    const uint slot = slots[key];
+    const uint4 bytes = key < block_keys ? reinterpret_cast<device const uint4 *>(
+        src + ulong(slot) * SPARSE_MQA_WIDTH + half_d * 128u)[i & 7u] : uint4(0);
+    const float scale = key < block_keys ? float(scales[ulong(slot) * 2u + half_d]) : 0.0f;
+#pragma unroll
+    for (uint j = 0; j < 4; ++j)
+      reinterpret_cast<threadgroup bfloat4 *>(kv)[i * 4u + j] = decode_q8_bf16_4(bytes[j], scale);
+  }
+}
+
 // All 16 MQA query heads of one row share a threadgroup (4 simdgroups, 128
 // threads). Reading Q directly from device memory (L1-resident, 8 KiB/row) and
 // staging K/V in two 128-dim halves keeps threadgroup memory to 10.3 KiB so 3
@@ -1924,7 +1953,8 @@ inline void sparse_mqa_core(device bfloat *query, device const uchar *keys, devi
                             device const uchar *values, device const uchar *value_scales,
                             device const uint *positions, device bfloat *output, device float *partials,
                             device float2 *meta, device const uint *pages, uint end, uint splits_arg, uint slot_bias,
-                            uint2 group, uint tid, uint lane, uint sg, threadgroup SparseMqaTile &tile) {
+                            uint2 group, uint tid, uint lane, uint sg, threadgroup SparseMqaTile &tile,
+                            SparseSuffix suffix = {}) {
   const uint split = Split ? group.x : 0u;
   const uint splits = Split ? splits_arg : 1u;
   const uint row = group.y;
@@ -1993,28 +2023,8 @@ inline void sparse_mqa_core(device bfloat *query, device const uchar *keys, devi
         }
       }
     } else if constexpr (KvMode == 2u) {
-      // 32 rows x 8 uint4s (128 INT8 bytes each) = 256 loads = 2 per thread, FP16 scale per group-128.
-      device const half *half_scales = reinterpret_cast<device const half *>(src_scales);
-      for (uint i = tid; i < 32 * 8; i += 128) {
-        const uint k_idx = i >> 3;
-        const uint vec = i & 7u;
-        threadgroup bfloat4 *dst = reinterpret_cast<threadgroup bfloat4 *>(tile.kv) + i * 4;
-        if (k_idx < block_keys) {
-          const uint slot = tile.slots[k_idx];
-          const uint4 packed = reinterpret_cast<device const uint4 *>(
-              src + ulong(slot) * SPARSE_MQA_WIDTH + half_d * 128u)[vec];
-          const float sc = float(half_scales[ulong(slot) * 2u + half_d]);
-          dst[0] = decode_q8_bf16_4(packed.x, sc);
-          dst[1] = decode_q8_bf16_4(packed.y, sc);
-          dst[2] = decode_q8_bf16_4(packed.z, sc);
-          dst[3] = decode_q8_bf16_4(packed.w, sc);
-        } else {
-          dst[0] = bfloat4(bfloat(0.0f));
-          dst[1] = bfloat4(bfloat(0.0f));
-          dst[2] = bfloat4(bfloat(0.0f));
-          dst[3] = bfloat4(bfloat(0.0f));
-        }
-      }
+      sparse_gather_q8(tile.kv, tile.slots, src, reinterpret_cast<device const half *>(src_scales),
+                       block_keys, half_d, tid);
     } else {
       device const bfloat *bf = reinterpret_cast<device const bfloat *>(src);
       for (uint i = tid; i < 32 * 16; i += 128) {
@@ -2034,7 +2044,7 @@ inline void sparse_mqa_core(device bfloat *query, device const uchar *keys, devi
     const uint block_keys = min(32u, j_end - j);
     if (tid < 32) {
       const uint pos = tid < block_keys ? (end <= SPARSE_KEYS ? (j + tid) : row_pos[j + tid]) : 0u;
-      tile.slots[tid] = tid < block_keys ? sparse_address(pages, pos + slot_bias) : 0u;
+      tile.slots[tid] = tid < block_keys ? sparse_slot(pages, pos, slot_bias, suffix) : 0u;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -2054,19 +2064,15 @@ inline void sparse_mqa_core(device bfloat *query, device const uchar *keys, devi
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-#pragma unroll
-    for (ushort i = 0; i < qk_acc.get_capacity(); ++i) {
-      if (!qk_acc.is_valid_element(i)) continue;
-      const auto idx = qk_acc.get_multidimensional_index(i);
-      tile.scores[idx[1] * 32 + idx[0]] = qk_acc[i] * (1.0f / 16.0f);
-    }
+    auto score_tile = tensor(tile.scores, extents<int, 32, 16>{});
+    qk_acc.store(score_tile);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float prob_reg[4];
 #pragma unroll
     for (uint h_off = 0; h_off < 4; ++h_off) {
       const uint h = sg * 4 + h_off;
-      const float s = lane < block_keys ? tile.scores[h * 32 + lane] : -INFINITY;
+      const float s = lane < block_keys ? tile.scores[h * 32 + lane] * (1.0f / 16.0f) : -INFINITY;
       const float bmax = simd_max(s);
       const float old_max = tile.row_max[h];
       const float new_max = max(old_max, bmax);
@@ -2218,7 +2224,7 @@ kernel void sparse_mqa_bf16_batch(device bfloat *query [[buffer(0)]], device con
   const SparseRowMeta rm = p.row[group.y];
   device const uint *pages = reinterpret_cast<device const uint *>(page_tables[rm.page_table]);
   sparse_mqa_core<false, 0u>(query, keys, nullptr, values, nullptr, positions, output, nullptr, nullptr, pages,
-                               rm.position + 1u, 1u, p.slot_bias, group, tid, lane, sg, tile);
+                               rm.position + 1u, 1u, p.slot_bias, group, tid, lane, sg, tile, rm.suffix);
 }
 
 kernel void sparse_mqa_fp8_batch(device bfloat *query [[buffer(0)]], device const uchar *keys [[buffer(1)]],
@@ -2232,7 +2238,7 @@ kernel void sparse_mqa_fp8_batch(device bfloat *query [[buffer(0)]], device cons
   const SparseRowMeta rm = p.row[group.y];
   device const uint *pages = reinterpret_cast<device const uint *>(page_tables[rm.page_table]);
   sparse_mqa_core<false, 1u>(query, keys, key_scales, values, value_scales, positions, output, nullptr, nullptr,
-                             pages, rm.position + 1u, 1u, p.slot_bias, group, tid, lane, sg, tile);
+                             pages, rm.position + 1u, 1u, p.slot_bias, group, tid, lane, sg, tile, rm.suffix);
 }
 
 kernel void sparse_mqa_q8_batch(device bfloat *query [[buffer(0)]], device const uchar *keys [[buffer(1)]],
@@ -2247,7 +2253,7 @@ kernel void sparse_mqa_q8_batch(device bfloat *query [[buffer(0)]], device const
   device const uint *pages = reinterpret_cast<device const uint *>(page_tables[rm.page_table]);
   sparse_mqa_core<false, 2u>(query, keys, reinterpret_cast<device const uchar *>(key_scales), values,
                              reinterpret_cast<device const uchar *>(value_scales), positions, output, nullptr, nullptr,
-                             pages, rm.position + 1u, 1u, p.slot_bias, group, tid, lane, sg, tile);
+                             pages, rm.position + 1u, 1u, p.slot_bias, group, tid, lane, sg, tile, rm.suffix);
 }
 
 kernel void sparse_mqa_split_bf16_batch(device bfloat *query [[buffer(0)]], device const uchar *keys [[buffer(1)]],
@@ -2264,7 +2270,7 @@ kernel void sparse_mqa_split_bf16_batch(device bfloat *query [[buffer(0)]], devi
   const SparseRowMeta rm = p.row[group.y];
   device const uint *pages = reinterpret_cast<device const uint *>(page_tables[rm.page_table]);
   sparse_mqa_core<true, 0u>(query, keys, nullptr, values, nullptr, positions, nullptr, partials, meta, pages,
-                              rm.position + 1u, p.splits, p.slot_bias, group, tid, lane, sg, tile);
+                              rm.position + 1u, p.splits, p.slot_bias, group, tid, lane, sg, tile, rm.suffix);
 }
 
 kernel void sparse_mqa_split_fp8_batch(device bfloat *query [[buffer(0)]], device const uchar *keys [[buffer(1)]],
@@ -2283,7 +2289,7 @@ kernel void sparse_mqa_split_fp8_batch(device bfloat *query [[buffer(0)]], devic
   const SparseRowMeta rm = p.row[group.y];
   device const uint *pages = reinterpret_cast<device const uint *>(page_tables[rm.page_table]);
   sparse_mqa_core<true, 1u>(query, keys, key_scales, values, value_scales, positions, nullptr, partials, meta, pages,
-                            rm.position + 1u, p.splits, p.slot_bias, group, tid, lane, sg, tile);
+                            rm.position + 1u, p.splits, p.slot_bias, group, tid, lane, sg, tile, rm.suffix);
 }
 
 kernel void sparse_mqa_split_q8_batch(device bfloat *query [[buffer(0)]], device const uchar *keys [[buffer(1)]],
@@ -2303,7 +2309,7 @@ kernel void sparse_mqa_split_q8_batch(device bfloat *query [[buffer(0)]], device
   device const uint *pages = reinterpret_cast<device const uint *>(page_tables[rm.page_table]);
   sparse_mqa_core<true, 2u>(query, keys, reinterpret_cast<device const uchar *>(key_scales), values,
                             reinterpret_cast<device const uchar *>(value_scales), positions, nullptr, partials, meta,
-                            pages, rm.position + 1u, p.splits, p.slot_bias, group, tid, lane, sg, tile);
+                            pages, rm.position + 1u, p.splits, p.slot_bias, group, tid, lane, sg, tile, rm.suffix);
 }
 
 kernel void sparse_mqa_reduce(device const float *partials [[buffer(0)]], device const float2 *meta [[buffer(1)]],
@@ -2345,6 +2351,6 @@ kernel void sparse_store_batch(device const bfloat *x [[buffer(0)]], device bflo
   const uint col = i % p.score_stride;
   const SparseRowMeta rm = p.row[row];
   device const uint *pages = reinterpret_cast<device const uint *>(page_tables[rm.page_table]);
-  const uint dest = sparse_address(pages, rm.position + p.slot_bias);
+  const uint dest = sparse_slot(pages, rm.position, p.slot_bias, rm.suffix);
   cache[ulong(dest) * p.score_stride + col] = x[i];
 }

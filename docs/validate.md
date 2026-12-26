@@ -202,6 +202,19 @@ source tree and commits.
 
 ## Validate NemoChonk Nano Preview
 
+Use `--weights q6` on a BF16 checkpoint to test Q6_G32. This changes the
+target GDP, FFN, sparse Q/O and routed down/up projections and keeps the
+target sparse KV and index projections in BF16. Embeddings, the head,
+predictor and router retain their usual formats.
+Use `--weights auto` for the Q8 baseline and `--weights original`
+for BF16 reference logits. `build/engine-tests/q6-g32` checks the packed
+planes and scales on the CPU.
+
+With an external DFlash2 draft, `SPLASH_V4_DFLASH_TREE=1` enables tree
+verification for one to eight lanes. It does not change built-in MTP.
+To collect committed trajectories for `dev/tools/distill_dflash2_uncensored.py`,
+set `SPLASH_V4_DFLASH_TAPS` to a separate output file for each server.
+
 Start the [native server](models.md#nemochonk-nano-preview) on port 8000
 with the full context window. Run the short check first to exercise sparse
 selection across a prefill boundary. The second check can take over an hour.

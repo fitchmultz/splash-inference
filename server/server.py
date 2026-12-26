@@ -997,7 +997,9 @@ class FrontendServer(HTTPServer):
         webui=True,
         max_request_bytes=serve_options.DEFAULT_MAX_REQUEST_BYTES,
         allowed_origins=(),
+        weights=serve_options.DEFAULT_WEIGHTS,
     ):
+        self.weights = weights
         self.max_request_bytes = max_request_bytes
         self.request_bodies = HttpAdmission(
             max(DEFAULT_REQUEST_BODY_BUDGET, 2 * max_request_bytes)
@@ -1044,6 +1046,7 @@ class FrontendServer(HTTPServer):
             "id": self.instance_id,
             "pid": os.getpid(),
             "model": self.app.model,
+            "weights": self.weights,
             "host": self.host,
             "port": self.server_port,
             "started_at": self.started_at,
@@ -1343,6 +1346,7 @@ def main():
                 webui=not args.no_webui,
                 max_request_bytes=args.max_request_size,
                 allowed_origins=args.allowed_origin,
+                weights=args.weights,
             )
         except OSError as error:
             raise ListenError(f"unable to start HTTP server: {error}") from None
@@ -1381,6 +1385,8 @@ def main():
         native_mistral = family.chat_format == TEKKEN
         if native_mistral:
             _resident_options(args)
+        elif args.weights == "q6":
+            raise OptionError("--weights q6 requires a NemoChonk Nano model")
         if args.loop_adapter is not None:
             named = args.loop_adapter
             args.loop_adapter = hub.loop_adapter_folder(named)

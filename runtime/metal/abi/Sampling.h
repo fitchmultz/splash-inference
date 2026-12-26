@@ -156,6 +156,7 @@ static_assert(sizeof(SelectorBatchParams) == 20 + 20 * SPLASH_DRAFT_TOKEN_RUNS +
 #define SPLASH_TREE_AGREEMENTS 4u
 // The most children of a draft row.
 #define SPLASH_TREE_CHILDREN 4u
+#define SPLASH_DRAFT_NOISE 0.5f
 
 // Grows trees best first by the product of step estimates sigmoid(slope * logit(q) + intercept[min(p, 6)]), a parent's
 // children, its likeliest candidates, adding up to at most its own. Past temperature 0, q weighs in the target's noise.
@@ -172,10 +173,12 @@ struct DraftTreeParams {
   float intercept[SPLASH_MAXIMUM_BATCH_WIDTH][SPLASH_DRAFT_PROPOSAL_TOKENS];
   float temperature[SPLASH_MAXIMUM_BATCH_WIDTH];
   uint32_t noise[SPLASH_MAXIMUM_BATCH_WIDTH][2]; // as TargetSamplingParams has it
+  // Nonzero: trees already holds the topology and treeTokens the child ranks.
+  uint8_t planned[SPLASH_MAXIMUM_BATCH_WIDTH];
 };
 
 static_assert(sizeof(DraftTreeParams) ==
-                  12 + 4 * SPLASH_STOP_TOKENS + (32 + 4 * SPLASH_DRAFT_PROPOSAL_TOKENS) * SPLASH_MAXIMUM_BATCH_WIDTH,
+                  12 + 4 * SPLASH_STOP_TOKENS + (33 + 4 * SPLASH_DRAFT_PROPOSAL_TOKENS) * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Draft tree parameters are the same size on both sides");
 
 // Rows go to the anchors, then to the largest estimates of all trees.
