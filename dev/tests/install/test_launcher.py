@@ -676,6 +676,63 @@ class LauncherTests(unittest.TestCase):
         options = set(re.findall(r'flag: "(--[a-z0-9-]+)"', table.read_text()))
         self.assertEqual(options, flags)
 
+    def test_serve_prunes_only_unlocked_ports_whose_owners_have_exited(self):
+        runtime = launcher.RUNTIME_DIR
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        self.assertEqual(dead.wait(), 0)
+        stale = json.dumps({"pid": dead.pid})
+        live = json.dumps({"pid": os.getpid()})
+        for port in range(9010, 9016):
+            (runtime / f"serve-{port}.lock").write_text(stale)
+            (runtime / f"serve-{port}.json").write_text(stale)
+        (runtime / "serve-9011.lock").unlink()
+        (runtime / "serve-9012.json").unlink()
+        (runtime / "serve-9013.lock").write_text(live)
+        (runtime / "serve-9014.json").write_text(live)
+        for port, record in ((9016, stale), (9017, live)):
+            (runtime / f"serve-{port}.lock").write_text('{"pid":')
+            (runtime / f"serve-{port}.json").write_text(record)
+        (runtime / "serve-other.json").write_text(stale)
+        with (
+            (runtime / "serve-9015.lock").open() as held,
+            mock.patch.object(launcher, "_prepare_start", return_value=runtime),
+            mock.patch.object(launcher.os, "execve"),
+        ):
+            fcntl.flock(held, fcntl.LOCK_EX)
+            launcher.serve(launcher.parse_args(["serve", "--model", MODEL_ID]))
+            self.assertTrue(
+                os.path.samefile(held.fileno(), runtime / "serve-9015.lock")
+            )
+        self.assertEqual(
+            {path.name for path in runtime.glob("serve-90*")},
+            {
+                f"serve-{port}.{ext}"
+                for port in (9013, 9014, 9015, 9017)
+                for ext in ("lock", "json")
+            },
+        )
+        self.assertEqual((runtime / "serve-other.json").read_text(), stale)
+
+    def test_start_reopens_a_port_lock_unlinked_between_open_and_flock(self):
+        path = launcher.RUNTIME_DIR / "serve-9123.lock"
+        flock = fcntl.flock
+        with path.open("a+") as exiting:
+            flock(exiting, fcntl.LOCK_EX)
+
+            def after_exit(lock, flags):
+                if not exiting.closed:
+                    path.unlink()
+                    exiting.close()
+                flock(lock, flags)
+
+            with (
+                mock.patch.object(fcntl, "flock", side_effect=after_exit),
+                launcher._claim_port(9123) as claimed,
+            ):
+                self.assertTrue(os.path.samefile(claimed.fileno(), path))
+                with path.open() as other, self.assertRaises(BlockingIOError):
+                    flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
     def test_distinct_ports_have_independent_locks_and_same_port_is_rejected(self):
         with tempfile.TemporaryDirectory() as temporary, socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))

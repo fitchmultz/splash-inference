@@ -1600,6 +1600,7 @@ def main():
             args.serve_record, serve_record.failure(serve_record.STOPPED, stopped)
         )
         raise SystemExit(ENGINE_STOPPED_STATUS)
+    serve_record.finished(args.serve_record)
 
 
 if __name__ == "__main__":
