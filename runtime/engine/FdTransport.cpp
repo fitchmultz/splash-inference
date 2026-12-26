@@ -17,6 +17,7 @@
 #include <mutex>
 #include <optional>
 #include <poll.h>
+#include <pthread/qos.h>
 #include <stdexcept>
 #include <system_error>
 #include <thread>
@@ -276,6 +277,7 @@ void FdTransport::setControlHandler(ControlHandler handler) {
 }
 
 NativeProcessExit FdTransport::run(NativeRuntime &loop) {
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
   std::shared_ptr<LoopWake> wake = wake_;
   loop.setCompletionNotifier([wake] { wake->notify(); });
   wake->inputTaken.store(true, std::memory_order_release);

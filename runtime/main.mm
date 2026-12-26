@@ -14,6 +14,7 @@
 #include <dispatch/dispatch.h>
 #include <mach-o/dyld.h>
 #include <mach/mach_error.h>
+#include <pthread/qos.h>
 #include <sysexits.h>
 #include <unistd.h>
 
@@ -421,6 +422,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
 
 // The transport opens before the command line is read, so that every failure before Ready reaches the server.
 int serveNative(int argc, char **argv) {
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
   if (const std::filesystem::path caches = splashCaches(); !caches.empty())
     reportLegacyWeightCache(caches / "weights");
   engine::FdTransport transport(STDIN_FILENO, STDOUT_FILENO);
