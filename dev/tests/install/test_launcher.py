@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -713,25 +714,55 @@ class LauncherTests(unittest.TestCase):
         )
         self.assertEqual((runtime / "serve-other.json").read_text(), stale)
 
+    def test_a_start_waits_for_pruning_instead_of_reporting_a_busy_port(self):
+        lock = launcher.RUNTIME_DIR / "serve-9123.lock"
+        lock.touch()
+        pruning = threading.Event()
+        vacant = launcher._vacant
+
+        def during_prune(path):
+            if path == lock:
+                pruning.set()
+                # Keep the old inode locked while the other start reaches it.
+                threading.Event().wait(0.1)
+            return vacant(path)
+
+        with (
+            mock.patch.object(launcher, "_vacant", side_effect=during_prune),
+            mock.patch.object(launcher, "_prepare_start", return_value=lock.parent),
+            mock.patch.object(launcher.os, "execve") as execute,
+            ThreadPoolExecutor() as workers,
+        ):
+            cleanup = workers.submit(launcher._prune_ports, 9124)
+            self.assertTrue(pruning.wait(5))
+            args = launcher.parse_args(["serve", "--model", MODEL_ID, "--port", "9123"])
+            launcher.serve(args)
+            cleanup.result()
+        execute.assert_called_once()
+
     def test_start_reopens_a_port_lock_unlinked_between_open_and_flock(self):
         path = launcher.RUNTIME_DIR / "serve-9123.lock"
         flock = fcntl.flock
-        with path.open("a+") as exiting:
-            flock(exiting, fcntl.LOCK_EX)
+        for still_held in (False, True):
+            with self.subTest(still_held=still_held), path.open("a+") as exiting:
+                flock(exiting, fcntl.LOCK_EX)
 
-            def after_exit(lock, flags):
-                if not exiting.closed:
-                    path.unlink()
-                    exiting.close()
-                flock(lock, flags)
+                def after_exit(lock, flags):
+                    if not exiting.closed and os.path.samefile(
+                        exiting.fileno(), lock.fileno()
+                    ):
+                        path.unlink()
+                        if not still_held:
+                            exiting.close()
+                    flock(lock, flags)
 
-            with (
-                mock.patch.object(fcntl, "flock", side_effect=after_exit),
-                launcher._claim_port(9123) as claimed,
-            ):
-                self.assertTrue(os.path.samefile(claimed.fileno(), path))
-                with path.open() as other, self.assertRaises(BlockingIOError):
-                    flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with (
+                    mock.patch.object(fcntl, "flock", side_effect=after_exit),
+                    launcher._claim_port(9123) as claimed,
+                ):
+                    self.assertTrue(os.path.samefile(claimed.fileno(), path))
+                    with path.open() as other, self.assertRaises(BlockingIOError):
+                        flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_distinct_ports_have_independent_locks_and_same_port_is_rejected(self):
         with tempfile.TemporaryDirectory() as temporary, socket.socket() as listener:

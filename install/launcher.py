@@ -512,12 +512,25 @@ def _serve_record(port):
 
 
 @contextlib.contextmanager
+def _port_guard():
+    """Wait for maintenance, but never for the lifetime of a serving process."""
+    directory = os.open(RUNTIME_DIR, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(directory)
+
+
+@contextlib.contextmanager
 def _claim_port(port):
     while True:
         with _serve_lock(port).open("a+") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
+                if not os.fstat(lock.fileno()).st_nlink:
+                    continue
                 raise LauncherError(
                     f"Splash is already serving{_words(_serve_lock_owner(lock))}; "
                     "stop it with Ctrl+C first, or serve on another --port"
@@ -559,7 +572,7 @@ def _prune_ports(starting):
         with contextlib.suppress(LauncherError, OSError, OverflowError):
             if not lock.exists() and not _vacant(record):
                 continue
-            with _claim_port(port):
+            with _port_guard(), _claim_port(port):
                 if _vacant(lock) and _vacant(record):
                     record.unlink(missing_ok=True)
                     lock.unlink()
@@ -571,7 +584,8 @@ def _record_refusal(port, failure):
     with contextlib.ExitStack() as held:
         try:
             RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
-            held.enter_context(_claim_port(port))
+            with _port_guard():
+                held.enter_context(_claim_port(port))
         except (LauncherError, OSError):
             return
         serve_record.failed(_serve_record(port), failure)
@@ -595,10 +609,11 @@ def serve(args):
     _prune_ports(args.port)
     record = _serve_record(args.port)
     with (
-        _claim_port(args.port) as lock,
         (RUNTIME_DIR / "serve.lock").open("a+") as installation,
         contextlib.ExitStack() as locks,
     ):
+        with _port_guard():
+            lock = locks.enter_context(_claim_port(args.port))
         lock.seek(0)
         lock.truncate()
         json.dump(
