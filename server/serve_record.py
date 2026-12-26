@@ -60,6 +60,30 @@ def failed(path: Path | None, failure: dict):
     entered(path, "failed", failure=failure)
 
 
+def owner(path: Path) -> int | None:
+    """The PID in a record or its lock, or None if the file is absent."""
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    value = json.loads(data)
+    pid = value.get("pid") if isinstance(value, dict) else None
+    if type(pid) is not int or pid <= 0:
+        raise ValueError("missing or invalid serve PID")
+    return pid
+
+
+def finished(path: Path | None):
+    """The launcher execs the server with the port lock still held. Unlink it last."""
+    if path is None:
+        return
+    lock = path.with_suffix(".lock")
+    with contextlib.suppress(OSError, ValueError):
+        if owner(lock) == os.getpid() == owner(path):
+            path.unlink()
+            lock.unlink()
+
+
 def _write(path, phase, **details):
     """Replace the record atomically; NotRecorded where it cannot be."""
     if path is None:

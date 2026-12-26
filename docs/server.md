@@ -159,8 +159,10 @@ the server should be serving; `/status` says the rest (`transport.recovering`,
 `loading` and `warming` again: those are a process that does not answer yet
 and ends if the phase fails, where a recovering server answers `/status`,
 waits out a backoff before it loads, and retries a restart that failed or
-stops. A server that was stopped or killed leaves its last record, so check
-that the `pid` runs or that the lock is held, and take a phase you do not
+stops. A clean shutdown removes the record and port lock. A failure or kill
+can leave both behind until a later `splash serve` finds the lock free and
+the recorded processes gone. Check that the `pid` runs or that the lock
+is held, and take a phase you do not
 know, as a later release may add one, for no news of the server. The
 launcher's `starting` record and the server's first `ready` fail the start
 where they cannot be written; once a server is ready, a record it cannot

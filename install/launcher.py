@@ -8,6 +8,7 @@ import fcntl
 import http.client
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -510,15 +511,82 @@ def _serve_record(port):
     return RUNTIME_DIR / f"serve-{port}.json"
 
 
+@contextlib.contextmanager
+def _port_guard():
+    """Wait for maintenance, but never for the lifetime of a serving process."""
+    directory = os.open(RUNTIME_DIR, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(directory)
+
+
+@contextlib.contextmanager
+def _claim_port(port):
+    while True:
+        with _serve_lock(port).open("a+") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if not os.fstat(lock.fileno()).st_nlink:
+                    continue
+                raise LauncherError(
+                    f"Splash is already serving{_words(_serve_lock_owner(lock))}; "
+                    "stop it with Ctrl+C first, or serve on another --port"
+                ) from None
+            # An exiting server may have unlinked this inode between open and
+            # flock. Never start on a lock that another opener cannot see.
+            if os.fstat(lock.fileno()).st_nlink:
+                yield lock
+                return
+
+
+def _vacant(path):
+    try:
+        pid = serve_record.owner(path)
+    except ValueError:
+        # Only the lock is written in place. A crash can leave half a PID
+        # there; we hold its flock and still check the atomic record.
+        return path.suffix == ".lock"
+    if pid is None:
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+def _prune_ports(starting):
+    """Recheck both owners under the port lock: a refusal can name a different PID."""
+    ports = {
+        int(match[1])
+        for path in RUNTIME_DIR.glob("serve-*")
+        if (match := re.fullmatch(r"serve-([1-9][0-9]{0,4})\.(?:lock|json)", path.name))
+    }
+    for port in ports:
+        if port == starting or port > 65535:
+            continue
+        record, lock = _serve_record(port), _serve_lock(port)
+        with contextlib.suppress(LauncherError, OSError, OverflowError):
+            if not lock.exists() and not _vacant(record):
+                continue
+            with _port_guard(), _claim_port(port):
+                if _vacant(lock) and _vacant(record):
+                    record.unlink(missing_ok=True)
+                    lock.unlink()
+
+
 def _record_refusal(port, failure):
     """Record a start refused before it held the port's lock, under that lock;
     one it cannot take leaves the record to its holder."""
     with contextlib.ExitStack() as held:
         try:
             RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
-            lock = held.enter_context(_serve_lock(port).open("a+"))
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+            with _port_guard():
+                held.enter_context(_claim_port(port))
+        except (LauncherError, OSError):
             return
         serve_record.failed(_serve_record(port), failure)
 
@@ -538,19 +606,14 @@ def serve(args):
         # exported, so that the agents the launcher starts do not see it.
         os.environ["PYTHONNOUSERSITE"] = "1"
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    _prune_ports(args.port)
     record = _serve_record(args.port)
     with (
-        _serve_lock(args.port).open("a+") as lock,
         (RUNTIME_DIR / "serve.lock").open("a+") as installation,
         contextlib.ExitStack() as locks,
     ):
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise LauncherError(
-                f"Splash is already serving{_words(_serve_lock_owner(lock))}; "
-                "stop it with Ctrl+C first, or serve on another --port"
-            ) from None
+        with _port_guard():
+            lock = locks.enter_context(_claim_port(args.port))
         lock.seek(0)
         lock.truncate()
         json.dump(

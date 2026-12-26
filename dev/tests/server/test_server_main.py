@@ -1,5 +1,6 @@
 import contextlib
 import dataclasses
+import fcntl
 import io
 import json
 import math
@@ -861,7 +862,13 @@ class ServerMainTests(unittest.TestCase):
         """Recovering while the engine in its place loads, then ready again, under the
         same pid."""
         keep_stop_signals(self)
-        record = Path(self.enterContext(tempfile.TemporaryDirectory())) / "s.json"
+        record = (
+            Path(self.enterContext(tempfile.TemporaryDirectory())) / "serve-9123.json"
+        )
+        lock = self.enterContext(record.with_suffix(".lock").open("w"))
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        json.dump({"pid": os.getpid()}, lock)
+        lock.flush()
         golden = json.loads(
             (GOLDEN / "serve_record_recovering_golden.json").read_text()
         )
@@ -886,7 +893,7 @@ class ServerMainTests(unittest.TestCase):
             api.main()
         ready = {"pid": os.getpid(), "phase": "ready"}
         self.assertEqual(phases, [ready, golden | {"pid": os.getpid()}, ready])
-        self.assertEqual(list(record.parent.iterdir()), [record])
+        self.assertEqual(list(record.parent.iterdir()), [])
 
     def test_a_ready_server_serves_on_when_its_record_cannot_be_written(self):
         """A warning line, and nothing more."""
