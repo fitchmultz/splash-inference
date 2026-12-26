@@ -324,13 +324,21 @@ class TekkenTest(unittest.TestCase):
         for body in (
             "",
             '{"city":"Rome',
-            '{"city":"[TOOL_CALLS]weather[ARGS]{}"',
+            '{"city":"[TOOL_CALLS]weather[ARGS]{}',
             '{"city":"[TOOL_CALLS]weather[ARGS]{}" oops}',
+            '{"limit": 100"}',
+            '{"city":"Rome",',
             '{"city":}',
+            '{"a":[1}',
+            '{"n":1e999',
+            r'{"s":"\ud800"',
+            '{"a":' + "[" * 128 + "0",
             args + "}",
             args + " and then",
             args + "[ARGS]{}",
             "Rome",
+            '"Rome"',
+            '["x"]',
             '["[TOOL_CALLS]weather[ARGS]{}"]',
         ):
             bad = header + body
@@ -360,6 +368,86 @@ class TekkenTest(unittest.TestCase):
             complete = end == len(good)
             self.assertEqual((content, len(calls)), ("", int(complete)))
             self.assertEqual(reader.rejections, [] if complete else ["cut"])
+
+    def test_unfinished_strings_at_end_of_output_are_not_closed(self):
+        policy = tool_policy({"weather": dict(type="object")})
+        for body in ('{"city":"Rome', '{"city":"Rome\\', '{"city":"Rome\\"'):
+            text = "[TOOL_CALLS]weather[ARGS]" + body
+            reader = Reader(policy, chat_format=TEKKEN, streaming=True)
+            put(reader, text, 1)
+            self.assertEqual(reader.finish()[:2], (text, []))
+            self.assertEqual(reader.rejections, ["invalid_arguments"])
+
+    def test_missing_object_close_keeps_call_marker_inside_string(self):
+        policy = tool_policy({"weather": dict(type="object")})
+        args = '{"city":"[TOOL_CALLS]weather[ARGS]{}"'
+        reader = Reader(policy, chat_format=TEKKEN, streaming=True)
+        self.assertEqual(put(reader, "[TOOL_CALLS]weather[ARGS]" + args, 1), [])
+        content, calls, owed = reader.finish()
+        self.assertEqual(content, "")
+        self.assertEqual(reader.rejections, [])
+        self.assertEqual([c["function"]["arguments"] for c in calls], [args + "}"])
+        self.assertEqual(streamed_arguments(owed), args + "}")
+
+    def test_missing_closers_at_next_call_and_end_of_output(self):
+        policy = tool_policy({"replace_text": dict(type="object")})
+        header = "[TOOL_CALLS]replace_text[ARGS]"
+        simple = '{"files":[{"path":"a","edits":[{"oldText":"x","newText":"y"}]}'
+        multiline = (
+            '{"files": [\n  {"path": "b", "edits": [\n'
+            r'    {"oldText":"say(\"x\")\n","newText":"say(`}]`)\n"}'
+            "\n  ]}"
+        )
+        for bodies in (
+            (simple,),
+            (multiline,),
+            (simple, multiline),
+            (multiline, simple),
+        ):
+            text = "".join(header + body for body in bodies)
+            expected = [body + "]}" for body in bodies]
+            for size in (1, 7, None):
+                for streaming in (False, True):
+                    with self.subTest(bodies=bodies, size=size, streaming=streaming):
+                        reader = Reader(policy, chat_format=TEKKEN, streaming=streaming)
+                        events = put(reader, text, size)
+                        content, calls, owed = reader.finish()
+                        self.assertEqual(content, "")
+                        self.assertEqual(reader.rejections, [])
+                        self.assertEqual(
+                            [c["function"]["arguments"] for c in calls], expected
+                        )
+                        self.assertEqual(
+                            streamed_arguments(events), "".join(expected[:-1])
+                        )
+                        self.assertEqual(streamed_arguments(owed), expected[-1])
+
+    def test_only_missing_delimiters_are_appended_and_never_on_cut(self):
+        policy = tool_policy({"weather": dict(type="object")})
+        header = "[TOOL_CALLS]weather[ARGS]"
+        for body, suffix in (
+            ('{"city":"Rome"', "}"),
+            ('{"a":[{"b":[{"city":"Rome"', "}]}]}"),
+            (r'{ "city" : "R\u006fme", "n": 1.0e+02 }', ""),
+        ):
+            for streaming in (False, True):
+                for incomplete in (False, True):
+                    with self.subTest(
+                        body=body, streaming=streaming, incomplete=incomplete
+                    ):
+                        reader = Reader(policy, chat_format=TEKKEN, streaming=streaming)
+                        self.assertEqual(put(reader, header + body + " \n", 1), [])
+                        content, calls, owed = reader.finish(incomplete=incomplete)
+                        dropped = incomplete and bool(suffix)
+                        self.assertEqual(content, "")
+                        self.assertEqual(reader.rejections, ["cut"] if dropped else [])
+                        self.assertEqual(
+                            [c["function"]["arguments"] for c in calls],
+                            [] if dropped else [body + suffix],
+                        )
+                        self.assertEqual(
+                            streamed_arguments(owed), "" if dropped else body + suffix
+                        )
 
     def test_call_markers_in_json_strings_are_argument_text(self):
         policy = tool_policy({"edit": dict(type="object")})

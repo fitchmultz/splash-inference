@@ -181,6 +181,35 @@ def _arguments_object(text):
     return isinstance(_json_value(text, depth=1), dict)
 
 
+def _close_unclosed_object(text):
+    """Append only missing container closers at a natural call boundary."""
+    if not text.startswith("{"):
+        return None
+    stack = []
+    quoted = escaped = False
+    for index, char in enumerate(text):
+        if escaped:
+            escaped = False
+        elif quoted:
+            escaped = char == "\\"
+            quoted = char != '"'
+        elif char == '"':
+            quoted = True
+        elif char in "{[":
+            stack.append("}" if char == "{" else "]")
+            if len(stack) > MAX_ARGUMENTS_DEPTH:
+                return None
+        elif char in "}]":
+            if not stack or stack.pop() != char:
+                return None
+            if not stack and index + 1 < len(text):
+                return None
+    if quoted or escaped or not stack:
+        return None
+    repaired = text + "".join(reversed(stack))
+    return repaired if _arguments_object(repaired) else None
+
+
 class _ObjectBoundary:
     """A bare object's call ends at the next opening outside a JSON string.
     Even after the last brace, keep any trailing text for whole-call validation."""
@@ -593,6 +622,12 @@ class OutputReader:
             if cut and not readable:
                 return
             arguments = arguments.strip()
+            if (
+                not readable
+                and (repaired := _close_unclosed_object(arguments)) is not None
+            ):
+                arguments = repaired
+                readable = True
             self.argument_fragments = [arguments]
         if not readable:
             self.rejections.append("invalid_arguments")
