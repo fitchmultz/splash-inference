@@ -1,6 +1,7 @@
 #import "MetalBackend.hpp"
 #include "AwakeClock.hpp"
 #include "CommandWatchdog.hpp"
+#include "MetalDevice.hpp"
 #include "ReadsInFlight.hpp"
 #include "Residency.hpp"
 #include "StderrLine.hpp"
@@ -2307,7 +2308,7 @@ MetalBackend::MetalBackend(std::string metallibPath, double residencyKeepAliveSe
         if (!(residencyKeepAliveSeconds > 0.0)) {
             throw MetalBackendError("residency keep-alive must be positive");
         }
-        impl_->device = MTLCreateSystemDefaultDevice();
+        impl_->device = systemDevice();
         if (!impl_->device) {
             throw MetalBackendError("Metal device unavailable");
         }
@@ -2359,7 +2360,7 @@ DeviceCapabilities probeDeviceCapabilities() {
     @autoreleasepool {
         DeviceCapabilities capabilities;
         readMacosVersion(capabilities);
-        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        id<MTLDevice> device = systemDevice();
         if (!device) throw MetalBackendError("Metal device unavailable");
         readDeviceCapabilities(device, capabilities);
         return capabilities;
