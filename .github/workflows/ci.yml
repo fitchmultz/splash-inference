@@ -64,7 +64,7 @@ jobs:
   app-check:
     name: Desktop app
     if: ${{ !github.event.pull_request.draft }}
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -80,18 +80,20 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
+      # Share the five hosted Mac slots with Python. Start the longest parts first.
+      max-parallel: 3
       matrix:
         include:
+          - part: engine-sim-tsan
+            title: ThreadSanitizer, engine-sim
+          - part: cache-property-tsan
+            title: ThreadSanitizer, cache-property
           - part: asan-main
             title: AddressSanitizer
           - part: engine-sim-asan
             title: AddressSanitizer, engine-sim
           - part: tsan
             title: ThreadSanitizer
-          - part: engine-sim-tsan
-            title: ThreadSanitizer, engine-sim
-          - part: cache-property-tsan
-            title: ThreadSanitizer, cache-property
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build and run the sanitizer tests
@@ -101,11 +103,12 @@ jobs:
     name: Python compatibility ${{ matrix.python-version }}
     if: ${{ !github.event.pull_request.draft }}
     runs-on: macos-26
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
-        python-version: ["3.12", "3.13", "3.14"]
+        python-version: ["3.12", "3.14", "3.13"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Homebrew/actions/setup-homebrew@d482da0e602890d3160aade42e72c8556103bf04

@@ -28,9 +28,9 @@ a CPU reference (`lora-peft`), and shared expert updates (`gguf-moe`).
 `ane-ffn` checks that an updated dense FFN stays on the GPU.
 
 `make check-native-build` builds every native test, benchmark and tool and
-runs none. Hosted CI uses `macos-26` for the CPU checks and
-`check-native-build` in one job, `check-app` in another, and five sanitizer
-jobs (`test-sanitizers-asan-main`,
+runs none. Hosted CI uses `xcode-27` for `check-app` and `macos-26` for
+the other hosted jobs. The CPU checks and `check-native-build` share one job.
+The sanitizer suite runs in five jobs (`test-sanitizers-asan-main`,
 `test-sanitizers-engine-sim-asan`, `test-sanitizers-tsan`,
 `test-sanitizers-engine-sim-tsan`, and `test-sanitizers-cache-property-tsan`).
 `make test-sanitizers-asan` runs both AddressSanitizer parts.
