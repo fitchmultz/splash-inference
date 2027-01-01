@@ -1544,6 +1544,7 @@ struct ServerTests {
             #!/bin/sh
             echo "$*"
             case "$*" in *" prepare "*)
+                trap 'exit 130' INT
                 echo '{"event": "download", "repo": "o/looped", "done": 12, "total": 24}'
                 n=0; while [ ! -e '\(go)' ] && [ $n -lt 100 ]; do sleep 0.1; n=$((n+1)); done
                 \(outcome);;

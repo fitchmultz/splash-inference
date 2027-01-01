@@ -28,10 +28,12 @@ a CPU reference (`lora-peft`), and shared expert updates (`gguf-moe`).
 `ane-ffn` checks that an updated dense FFN stays on the GPU.
 
 `make check-native-build` builds every native test, benchmark and tool and
-runs none. Hosted CI runs the CPU checks and `check-native-build` in one job,
-`check-app` in another and `test-sanitizers` in four beside them, a part
-each (`test-sanitizers-asan`, `test-sanitizers-tsan`,
-`test-sanitizers-engine-sim-tsan` and `test-sanitizers-cache-property-tsan`).
+runs none. Routine hosted CI uses five Mac jobs: the native checks, the desktop
+app checks, and Python compatibility on 3.12, 3.13, and 3.14. The desktop app
+job uses `xcode-27`; the others use `macos-26`. Each job runs one part of
+`test-sanitizers` in a separate step, even if the other checks fail, provided
+checkout succeeded and the job was not canceled.
+`make test-sanitizers-asan` runs both AddressSanitizer parts.
 `make test-sanitizers` runs the CPU tests that start threads, the control
 plane's (`engine`, `native-engine-loop`, the cache, protocol and transport
 tests) among them, under AddressSanitizer with UndefinedBehavior and under
