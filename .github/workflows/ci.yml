@@ -41,13 +41,18 @@ env:
 
 jobs:
   engine-check:
-    name: Production, CPU runtime and native builds
+    name: Production, CPU runtime, native builds and ThreadSanitizer
     if: ${{ !github.event.pull_request.draft }}
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 70
+    env:
+      SANITIZER_PART: tsan
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Homebrew/actions/setup-homebrew@d482da0e602890d3160aade42e72c8556103bf04
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+      - &setup-homebrew
+        uses: Homebrew/actions/setup-homebrew@d482da0e602890d3160aade42e72c8556103bf04
       - name: Install the Metal toolchain
         uses: ./.github/actions/metal-toolchain
         with:
@@ -55,73 +60,70 @@ jobs:
       - name: Install Python 3.13
         run: HOMEBREW_NO_AUTO_UPDATE=1 brew install python@3.13
       - name: Run the source checks and build production and every native test and tool
+        timeout-minutes: 30
         run: make -j"$(sysctl -n hw.ncpu)" check-source check-native-build PYTHON_CANDIDATES="$(brew --prefix python@3.13)/bin/python3.13"
       - name: Run the CPU runtime checks
+        timeout-minutes: 30
         run: make check-native-cpu PYTHON_CANDIDATES="$(brew --prefix python@3.13)/bin/python3.13"
+      - &sanitizer
+        name: Run the ${{ env.SANITIZER_PART }} sanitizer tests
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        timeout-minutes: 30
+        run: make -j"$(sysctl -n hw.ncpu)" "test-sanitizers-$SANITIZER_PART"
 
   # The app's tests share no build with the engine's; SwiftTerm, a package the
   # app takes, compiles Metal shaders.
   app-check:
-    name: Desktop app
+    name: Desktop app and engine-sim ThreadSanitizer
     if: ${{ !github.event.pull_request.draft }}
     runs-on: xcode-27
-    timeout-minutes: 20
+    timeout-minutes: 60
+    env:
+      SANITIZER_PART: engine-sim-tsan
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install the Metal toolchain
+      - *checkout
+      - &metal-toolchain
+        name: Install the Metal toolchain
         uses: ./.github/actions/metal-toolchain
       - name: Test the desktop app
+        timeout-minutes: 20
         run: make check-app
-
-  sanitizers:
-    name: Native sanitizers (${{ matrix.title }})
-    if: ${{ !github.event.pull_request.draft }}
-    runs-on: macos-26
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      # Share the five hosted Mac slots with Python. Start the longest parts first.
-      max-parallel: 3
-      matrix:
-        include:
-          - part: engine-sim-tsan
-            title: ThreadSanitizer, engine-sim
-          - part: cache-property-tsan
-            title: ThreadSanitizer, cache-property
-          - part: asan-main
-            title: AddressSanitizer
-          - part: engine-sim-asan
-            title: AddressSanitizer, engine-sim
-          - part: tsan
-            title: ThreadSanitizer
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Build and run the sanitizer tests
-        run: make -j"$(sysctl -n hw.ncpu)" test-sanitizers-${{ matrix.part }}
+      - *sanitizer
 
   python-compatibility:
-    name: Python compatibility ${{ matrix.python-version }}
+    name: Python ${{ matrix.python-version }} compatibility and ${{ matrix.sanitizer-title }}
     if: ${{ !github.event.pull_request.draft }}
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 70
     strategy:
       fail-fast: false
-      max-parallel: 2
       matrix:
-        python-version: ["3.12", "3.14", "3.13"]
+        include:
+          - python-version: "3.12"
+            sanitizer-part: asan-main
+            sanitizer-title: AddressSanitizer
+          - python-version: "3.14"
+            sanitizer-part: engine-sim-asan
+            sanitizer-title: engine-sim AddressSanitizer
+          - python-version: "3.13"
+            sanitizer-part: cache-property-tsan
+            sanitizer-title: cache-property ThreadSanitizer
+    env:
+      SANITIZER_PART: ${{ matrix.sanitizer-part }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Homebrew/actions/setup-homebrew@d482da0e602890d3160aade42e72c8556103bf04
-      - name: Install the Metal toolchain
-        uses: ./.github/actions/metal-toolchain
+      - *checkout
+      - *setup-homebrew
+      - *metal-toolchain
       - name: Install Python and fish for the completion tests
         run: HOMEBREW_NO_AUTO_UPDATE=1 brew install python@${{ matrix.python-version }} fish
       # The test modules four at a time, a process each (dev/tools/python_tests.py).
       - name: Run the Python tests and source checks
+        timeout-minutes: 30
         run: |
           make -j"$(sysctl -n hw.ncpu)" check-python PYTHON_TEST_JOBS=4 PYTHON_CANDIDATES="$(brew --prefix python@${{ matrix.python-version }})/bin/python${{ matrix.python-version }}"
           actual=$(.venv/bin/python -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
           test "$actual" = "${{ matrix.python-version }}"
+      - *sanitizer
 
   release-hardware:
     name: Release gate (${{ matrix.runner_label }})
