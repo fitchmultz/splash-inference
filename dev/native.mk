@@ -1080,40 +1080,29 @@ $(SANITIZER_CONFIG_TARGETS): | $(ENGINE_SANITIZER_BUILD)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_SANITIZER_CXXFLAGS) -fsanitize=$(SANITIZERS) \
 		$(TEST_INPUTS) -o $@
 
-.PHONY: test-sanitizers test-sanitizers-asan test-sanitizers-tsan test-sanitizers-engine-sim-tsan \
-	test-sanitizers-engine-sim-tsan-apart test-sanitizers-engine-sim-tsan-rest \
+.PHONY: test-sanitizers test-sanitizers-asan test-sanitizers-asan-main test-sanitizers-tsan \
 	test-sanitizers-cache-property-tsan $(addprefix test-sanitizers-cache-property-,\
 	$(foreach test,runs take take-used,asan-$(test) tsan-$(test)))
 ASAN_TEST_ENV := ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 \
 	UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
 TSAN_TEST_ENV := TSAN_OPTIONS=halt_on_error=1
-# engine-sim under the sanitizers runs every scenario but those too long for
-# them: testRegrowthAfterABurstTakesOnlyCacheThatFreesNow runs past 5 minutes
-# under ThreadSanitizer, and testChurnKeepsItsBoundsWhereLanesConvert's 12
-# churns take about 2 each there, where each of the others takes at most 2.
-# test-engine-cpu runs every scenario.
+# The sanitizers leave two long engine-sim scenarios to test-engine-cpu,
+# which runs every scenario.
 ENGINE_SIM_SANITIZER_SKIPPED := sim/testRegrowthAfterABurstTakesOnlyCacheThatFreesNow \
 	sim/testChurnKeepsItsBoundsWhereLanesConvert
 # The names of sim binary $(1)'s scenarios but the skipped ones and those
 # $(2) names, for --filter.
 engine_sim_sanitizer_scenarios = "$$($(1) --list | grep -v -x -F $(foreach name,$(ENGINE_SIM_SANITIZER_SKIPPED) $(2),-e $(name)) | paste -s -d , -)"
-# test-sanitizers runs the CPU tests that start threads under AddressSanitizer
-# with UndefinedBehavior (test-sanitizers-asan) and under ThreadSanitizer
-# (test-sanitizers-tsan), the two longest runs under ThreadSanitizer in parts
-# of their own (test-sanitizers-engine-sim-tsan and
-# test-sanitizers-cache-property-tsan). Each part builds only what it runs, so
-# hosted CI runs the four on runners of their own beside one another; and the
-# longest runs split, to run beside one another under make -j: cache-property's
-# three tests (a third of its time each) and, under ThreadSanitizer,
-# engine-sim's longest scenario (more than half its time) and the rest. Each
-# part takes at most 10 minutes there, where the 54 minutes of tests ran one
-# after another (12-02).
+# Hosted CI runs engine-sim for both sanitizers and cache-property for TSan
+# in separate jobs. Each job builds only what it runs, and make -j runs the
+# engine-sim partitions and cache-property cases in parallel.
 SANITIZER_TSAN_ALONE := $(TEST_ENGINE_SIM_TSAN) $(TEST_CACHE_PROPERTY_TSAN)
 CACHE_PROPERTY_ASAN_TESTS := $(addprefix test-sanitizers-cache-property-asan-,runs take take-used)
 test-sanitizers: test-sanitizers-asan test-sanitizers-tsan test-sanitizers-engine-sim-tsan \
 	test-sanitizers-cache-property-tsan
 
-test-sanitizers-asan: $(filter %-asan-ubsan,$(SANITIZER_CONFIG_TARGETS)) \
+test-sanitizers-asan: test-sanitizers-asan-main test-sanitizers-engine-sim-asan
+test-sanitizers-asan-main: $(filter-out $(TEST_ENGINE_SIM_ASAN),$(filter %-asan-ubsan,$(SANITIZER_CONFIG_TARGETS))) \
 	$(CACHE_PROPERTY_ASAN_TESTS)
 	$(ASAN_TEST_ENV) $(TEST_SLOT_FILE_ASAN)
 	$(ASAN_TEST_ENV) $(TEST_KV_SLOT_FORMAT_ASAN)
@@ -1130,7 +1119,6 @@ test-sanitizers-asan: $(filter %-asan-ubsan,$(SANITIZER_CONFIG_TARGETS)) \
 	$(ASAN_TEST_ENV) $(TEST_TIMING_PROFILE_ASAN)
 	$(ASAN_TEST_ENV) $(TEST_FD_TRANSPORT_ASAN)
 	$(ASAN_TEST_ENV) $(TEST_NATIVE_LOOP_ASAN)
-	$(ASAN_TEST_ENV) $(TEST_ENGINE_SIM_ASAN) --filter $(call engine_sim_sanitizer_scenarios,$(TEST_ENGINE_SIM_ASAN))
 	$(ASAN_TEST_ENV) $(TEST_ANE_FFN_CALIBRATION_ASAN)
 	$(ASAN_TEST_ENV) $(TEST_ANE_FFN_BREAKER_ASAN)
 	$(ASAN_TEST_ENV) $(TEST_SPARSE_ROW_STORE_ASAN)
@@ -1164,15 +1152,22 @@ test-sanitizers-tsan: $(filter-out $(SANITIZER_TSAN_ALONE),$(filter %-tsan,$(SAN
 	$(TSAN_TEST_ENV) $(TEST_ELASTIC_KV_TSAN)
 	$(TSAN_TEST_ENV) $(TEST_SLOT_RECYCLER_TSAN)
 
+ENGINE_SIM_ASAN_PARTS := $(addprefix test-sanitizers-engine-sim-asan-,apart rest)
+ENGINE_SIM_TSAN_PARTS := $(addprefix test-sanitizers-engine-sim-tsan-,apart rest)
+.PHONY: test-sanitizers-engine-sim-asan test-sanitizers-engine-sim-tsan \
+	$(ENGINE_SIM_ASAN_PARTS) $(ENGINE_SIM_TSAN_PARTS)
+test-sanitizers-engine-sim-asan: $(ENGINE_SIM_ASAN_PARTS)
+test-sanitizers-engine-sim-tsan: $(ENGINE_SIM_TSAN_PARTS)
+$(ENGINE_SIM_ASAN_PARTS): SANITIZER_TEST_ENV := $(ASAN_TEST_ENV)
+$(ENGINE_SIM_TSAN_PARTS): SANITIZER_TEST_ENV := $(TSAN_TEST_ENV)
+$(ENGINE_SIM_ASAN_PARTS): $(TEST_ENGINE_SIM_ASAN)
+$(ENGINE_SIM_TSAN_PARTS): $(TEST_ENGINE_SIM_TSAN)
 # A renamed scenario fails the run of the old name, which then runs none.
-ENGINE_SIM_TSAN_APART := sim/testRandomSchedulesWithReleasesEndAsWithoutThem
-test-sanitizers-engine-sim-tsan: test-sanitizers-engine-sim-tsan-apart \
-	test-sanitizers-engine-sim-tsan-rest
-test-sanitizers-engine-sim-tsan-apart: $(TEST_ENGINE_SIM_TSAN)
-	$(TSAN_TEST_ENV) $(TEST_ENGINE_SIM_TSAN) --filter $(ENGINE_SIM_TSAN_APART)
-test-sanitizers-engine-sim-tsan-rest: $(TEST_ENGINE_SIM_TSAN)
-	$(TSAN_TEST_ENV) $(TEST_ENGINE_SIM_TSAN) \
-		--filter $(call engine_sim_sanitizer_scenarios,$(TEST_ENGINE_SIM_TSAN),$(ENGINE_SIM_TSAN_APART))
+ENGINE_SIM_SANITIZER_APART := sim/testRandomSchedulesWithReleasesEndAsWithoutThem
+$(filter %-apart,$(ENGINE_SIM_ASAN_PARTS) $(ENGINE_SIM_TSAN_PARTS)):
+	$(SANITIZER_TEST_ENV) $< --filter $(ENGINE_SIM_SANITIZER_APART)
+$(filter %-rest,$(ENGINE_SIM_ASAN_PARTS) $(ENGINE_SIM_TSAN_PARTS)):
+	$(SANITIZER_TEST_ENV) $< --filter $(call engine_sim_sanitizer_scenarios,$<,$(ENGINE_SIM_SANITIZER_APART))
 
 $(CACHE_PROPERTY_ASAN_TESTS): test-sanitizers-cache-property-asan-%: $(TEST_CACHE_PROPERTY_ASAN)
 	$(ASAN_TEST_ENV) $(TEST_CACHE_PROPERTY_ASAN) $*
