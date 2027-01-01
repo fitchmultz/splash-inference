@@ -48,7 +48,7 @@ jobs:
   engine-check:
     name: Production, CPU runtime and native builds
     if: ${{ !github.event.pull_request.draft }}
-    runs-on: blacksmith-6vcpu-macos-27
+    runs-on: xcode-27
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -69,7 +69,7 @@ jobs:
   app-check:
     name: Desktop app
     if: ${{ !github.event.pull_request.draft }}
-    runs-on: blacksmith-6vcpu-macos-27
+    runs-on: xcode-27
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -81,8 +81,7 @@ jobs:
   sanitizers:
     name: Native sanitizers (${{ matrix.title }})
     if: ${{ !github.event.pull_request.draft }}
-    runs-on: blacksmith-6vcpu-macos-27
-    # The longest part takes about 10 minutes on this runner (12-02).
+    runs-on: xcode-27
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -104,7 +103,7 @@ jobs:
   python-compatibility:
     name: Python compatibility ${{ matrix.python-version }}
     if: ${{ !github.event.pull_request.draft }}
-    runs-on: blacksmith-6vcpu-macos-27
+    runs-on: xcode-27
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -217,7 +216,7 @@ jobs:
     name: Release gate (weight images on every Mac)
     needs: release-hardware
     if: ${{ !cancelled() && needs.release-hardware.result != 'skipped' }}
-    runs-on: blacksmith-6vcpu-macos-27
+    runs-on: xcode-27
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
