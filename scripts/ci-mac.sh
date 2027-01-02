@@ -59,18 +59,58 @@ ensure_python() {
   printf '%s\n' "$python"
 }
 
+run_with_timeout() {
+  local seconds=$1 runner status=0
+  shift
+  if runner=$(command -v gtimeout || command -v timeout); then
+    "$runner" -k 5s "$seconds" "$@" || status=$?
+  else
+    # Xcode supplies Python even when the image has no GNU coreutils.
+    python3 -c '
+from contextlib import suppress
+import os
+import signal
+import subprocess
+import sys
+
+def cancel(signum, _frame):
+    raise SystemExit(128 + signum)
+
+for sig in (signal.SIGINT, signal.SIGTERM):
+    signal.signal(sig, cancel)
+
+child = subprocess.Popen(sys.argv[2:], start_new_session=True)
+try:
+    status = child.wait(timeout=int(sys.argv[1]))
+except subprocess.TimeoutExpired:
+    raise SystemExit(124)
+finally:
+    if child.returncode is None:
+        with suppress(ProcessLookupError):
+            os.killpg(child.pid, signal.SIGKILL)
+        child.wait()
+
+raise SystemExit(status if status >= 0 else 128 - status)
+' "$seconds" "$@" || status=$?
+  fi
+  if [[ "$status" == 124 ]]; then
+    printf 'Timed out after %s seconds: %s\n' "$seconds" "$*" >&2
+  fi
+  return "$status"
+}
+
 run_checks() {
   ensure_metal || return
-  local python actual
+  local python
   case "$suite" in
     prod-tsan)
       python=$(ensure_python 3.13) || return
-      make -j"$(sysctl -n hw.ncpu)" check-source check-native-build PYTHON_CANDIDATES="$python" &&
-        make check-native-cpu PYTHON_CANDIDATES="$python"
+      run_with_timeout 1800 make -j"$(sysctl -n hw.ncpu)" check-source check-native-build PYTHON_CANDIDATES="$python" &&
+        run_with_timeout 1800 make check-native-cpu PYTHON_CANDIDATES="$python"
       ;;
     app-engine-tsan)
       # SwiftTerm compiles Metal shaders; this does not share the engine build.
-      make check-app
+      run_with_timeout 1200 make check-app
       ;;
     *)
       python=$(ensure_python "$version") || return
@@ -78,12 +118,14 @@ run_checks() {
         brew_install fish || return
       fi
       # Test modules run four at a time, a process each (dev/tools/python_tests.py).
-      make -j"$(sysctl -n hw.ncpu)" check-python PYTHON_TEST_JOBS=4 PYTHON_CANDIDATES="$python" || return
-      actual=$(.venv/bin/python -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")') || return
-      if [[ "$actual" != "$version" ]]; then
-        printf 'Expected Python %s, got %s\n' "$version" "$actual" >&2
-        return 1
-      fi
+      run_with_timeout 1800 bash -euc '
+        make -j"$(sysctl -n hw.ncpu)" check-python PYTHON_TEST_JOBS=4 PYTHON_CANDIDATES="$1"
+        actual=$(.venv/bin/python -c "import sys; print(f\"{sys.version_info.major}.{sys.version_info.minor}\")")
+        if [[ "$actual" != "$2" ]]; then
+          printf "Expected Python %s, got %s\n" "$2" "$actual" >&2
+          exit 1
+        fi
+      ' -- "$python" "$version"
       ;;
   esac
 }
