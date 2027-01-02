@@ -9,6 +9,22 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
+      mac_worker:
+        description: Run a dispatched macOS suite
+        type: boolean
+        default: false
+      mac_sha:
+        type: string
+        default: ''
+      mac_profile:
+        type: string
+        default: ''
+      mac_suite:
+        type: string
+        default: ''
+      mac_event:
+        type: string
+        default: ''
       release_gate:
         description: Run the real-model release gate on the Apple Silicon hardware matrix
         required: false
@@ -26,8 +42,8 @@ on:
         default: false
 
 concurrency:
-  group: runtime-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+  group: runtime-${{ github.workflow }}-${{ inputs.mac_worker && format('worker:{0}:{1}:{2}:{3}', inputs.mac_worker, inputs.mac_sha, inputs.mac_profile, inputs.mac_suite) || github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ !inputs.mac_worker && github.event_name != 'workflow_dispatch' }}
 
 permissions:
   contents: read
@@ -40,94 +56,49 @@ env:
   GGUF_35B: unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M
 
 jobs:
-  engine-check:
-    name: Production, CPU runtime, native builds and ThreadSanitizer
-    if: ${{ !github.event.pull_request.draft }}
-    runs-on: macos-26
-    timeout-minutes: 70
-    env:
-      SANITIZER_PART: tsan
-    steps:
-      - &checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        id: checkout
-      - &setup-homebrew
-        uses: Homebrew/actions/setup-homebrew@d482da0e602890d3160aade42e72c8556103bf04
-      - name: Install the Metal toolchain
-        uses: ./.github/actions/metal-toolchain
-        with:
-          save: true
-      - name: Install Python 3.13
-        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install python@3.13
-      - name: Run the source checks and build production and every native test and tool
-        timeout-minutes: 30
-        run: make -j"$(sysctl -n hw.ncpu)" check-source check-native-build PYTHON_CANDIDATES="$(brew --prefix python@3.13)/bin/python3.13"
-      - name: Run the CPU runtime checks
-        timeout-minutes: 30
-        run: make check-native-cpu PYTHON_CANDIDATES="$(brew --prefix python@3.13)/bin/python3.13"
-      - &sanitizer
-        name: Run the ${{ env.SANITIZER_PART }} sanitizer tests
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        timeout-minutes: 30
-        run: make -j"$(sysctl -n hw.ncpu)" "test-sanitizers-$SANITIZER_PART"
-
-  # The app's tests share no build with the engine's; SwiftTerm, a package the
-  # app takes, compiles Metal shaders.
-  app-check:
-    name: Desktop app and engine-sim ThreadSanitizer
-    if: ${{ !github.event.pull_request.draft }}
-    runs-on: xcode-27
-    timeout-minutes: 60
-    env:
-      SANITIZER_PART: engine-sim-tsan
-    steps:
-      - *checkout
-      - &metal-toolchain
-        name: Install the Metal toolchain
-        uses: ./.github/actions/metal-toolchain
-      - name: Test the desktop app
-        timeout-minutes: 20
-        run: make check-app
-      - *sanitizer
-
-  python-compatibility:
-    name: Python ${{ matrix.python-version }} compatibility and ${{ matrix.sanitizer-title }}
-    if: ${{ !github.event.pull_request.draft }}
-    runs-on: macos-26
-    timeout-minutes: 70
+  macos:
+    name: ${{ matrix.name }}
+    if: ${{ !inputs.mac_worker && !github.event.pull_request.draft }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - python-version: "3.12"
-            sanitizer-part: asan-main
-            sanitizer-title: AddressSanitizer
-          - python-version: "3.14"
-            sanitizer-part: engine-sim-asan
-            sanitizer-title: engine-sim AddressSanitizer
-          - python-version: "3.13"
-            sanitizer-part: cache-property-tsan
-            sanitizer-title: cache-property ThreadSanitizer
-    env:
-      SANITIZER_PART: ${{ matrix.sanitizer-part }}
-    steps:
-      - *checkout
-      - *setup-homebrew
-      - *metal-toolchain
-      - name: Install Python and fish for the completion tests
-        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install python@${{ matrix.python-version }} fish
-      # The test modules four at a time, a process each (dev/tools/python_tests.py).
-      - name: Run the Python tests and source checks
-        timeout-minutes: 30
-        run: |
-          make -j"$(sysctl -n hw.ncpu)" check-python PYTHON_TEST_JOBS=4 PYTHON_CANDIDATES="$(brew --prefix python@${{ matrix.python-version }})/bin/python${{ matrix.python-version }}"
-          actual=$(.venv/bin/python -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
-          test "$actual" = "${{ matrix.python-version }}"
-      - *sanitizer
+          - suite: prod-tsan
+            name: Production, CPU runtime, native builds and ThreadSanitizer
+          - suite: app-engine-tsan
+            name: Desktop app and engine-sim ThreadSanitizer
+          - suite: py312-asan
+            name: Python 3.12 compatibility and AddressSanitizer
+          - suite: py314-engine-asan
+            name: Python 3.14 compatibility and engine-sim AddressSanitizer
+          - suite: py313-cache-tsan
+            name: Python 3.13 compatibility and cache-property ThreadSanitizer
+    permissions:
+      actions: write
+      contents: read
+      statuses: read
+    uses: fitchmultz/.github/.github/workflows/macos-run.yml@9934ef2573cc617a8cefc619c17aef2b9c35f901
+    with:
+      profile: xcode-27
+      suite: ${{ matrix.suite }}
+      workflow: ci.yml
+      mode: hosted-first
+      timeout-minutes: 95
+
+  macos-worker:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.mac_worker }}
+    permissions:
+      contents: read
+    uses: fitchmultz/.github/.github/workflows/macos-worker.yml@9934ef2573cc617a8cefc619c17aef2b9c35f901
+    with:
+      sha: ${{ inputs.mac_sha }}
+      profile: ${{ inputs.mac_profile }}
+      suite: ${{ inputs.mac_suite }}
+      event: ${{ inputs.mac_event }}
 
   release-hardware:
     name: Release gate (${{ matrix.runner_label }})
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.release_gate == true }}
+    if: ${{ !inputs.mac_worker && github.event_name == 'workflow_dispatch' && inputs.release_gate == true }}
     strategy:
       fail-fast: false
       matrix:
@@ -217,7 +188,7 @@ jobs:
   release-weights:
     name: Release gate (weight images on every Mac)
     needs: release-hardware
-    if: ${{ !cancelled() && needs.release-hardware.result != 'skipped' }}
+    if: ${{ !inputs.mac_worker && github.event_name == 'workflow_dispatch' && inputs.release_gate == true && !cancelled() && needs.release-hardware.result != 'skipped' }}
     runs-on: macos-26
     timeout-minutes: 10
     steps:
